@@ -1,0 +1,5799 @@
+//! The editor window.
+
+use crate::doc::*;
+use crate::filedlg::{FileDialog, Purpose};
+use crate::geom::*;
+use crate::stitch::{self, Cache, Cmd};
+use crate::prims::{self, ArcKind, Param, Prim};
+use crate::{ops, pes, shapelib, svgimp, text, threads, trace};
+use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Tool {
+    Select,
+    Nodes,
+    Rect,
+    Ellipse,
+    Pen,
+    Text,
+    Pan,
+    /// draw orientation lines across an object (manual direction)
+    Guide,
+    /// cut objects in two along a dragged line
+    Knife,
+    /// arc, fan or chord
+    Arc,
+    /// free-hand pencil
+    Pencil,
+}
+
+/// Arrow keys move the selection this much (mm); with Shift, the big step.
+const ARROW_STEP: f64 = 0.5;
+const ARROW_STEP_BIG: f64 = 5.0;
+/// Shift while dragging snaps rotations / copy angles to this (degrees).
+const ANGLE_SNAP: f64 = 15.0;
+/// How far (mm) the pencil's smoothed outline may stray from the hand trail.
+const PENCIL_SMOOTH_MM: f64 = 0.3;
+
+/// Closed rings and open lines of an object, for previews (stitch objects
+/// show their outer box).
+fn item_outlines(it: &Item) -> Vec<Vec<P>> {
+    match &it.body {
+        Body::Shape(s) => s
+            .flat()
+            .into_iter()
+            .map(|(mut v, closed)| {
+                if closed {
+                    if let Some(f) = v.first().copied() {
+                        v.push(f);
+                    }
+                }
+                v
+            })
+            .collect(),
+        Body::Stitches(_) => {
+            let b = it.bbox();
+            if !b.is_valid() {
+                return Vec::new();
+            }
+            vec![vec![b.min, p(b.max.x, b.min.y), b.max, p(b.min.x, b.max.y), b.min]]
+        }
+    }
+}
+
+/// Is `q` inside the closed polygon `poly`?
+fn in_lasso(q: P, poly: &[P]) -> bool {
+    point_in_polys(q, &[poly.to_vec()])
+}
+
+/// The selection without locked (or vanished) objects.
+fn unlocked(items: &[Item], sel: &[usize]) -> Vec<usize> {
+    sel.iter().copied().filter(|&i| items.get(i).is_some_and(|it| !it.locked)).collect()
+}
+
+/// Visible, unlocked objects a free-hand loop catches: its centre or any
+/// point of its outline inside.
+fn lasso_hits(items: &[Item], loop_pts: &[P]) -> Vec<usize> {
+    (0..items.len())
+        .filter(|&i| items[i].visible && !items[i].locked)
+        .filter(|&i| {
+            let b = items[i].bbox();
+            b.is_valid() && (in_lasso(b.center(), loop_pts) || item_outlines(&items[i]).iter().flatten().any(|q| in_lasso(*q, loop_pts)))
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn square(c: P, h: f64) -> Item {
+        Item::shape("q", Shape::new(vec![rect_path(c - p(h, h), c + p(h, h))], Sewing::default()))
+    }
+
+    #[test]
+    fn lasso_and_locked_objects() {
+        let mut items = vec![square(p(0.0, 0.0), 5.0), square(p(30.0, 0.0), 5.0), square(p(0.0, 30.0), 5.0)];
+        // a triangle around the first two squares, missing the third
+        let lasso = vec![p(-10.0, -10.0), p(45.0, -10.0), p(10.0, 12.0)];
+        assert_eq!(lasso_hits(&items, &lasso), vec![0, 1]);
+        items[1].locked = true;
+        assert_eq!(lasso_hits(&items, &lasso), vec![0]);
+        // locked objects drop out of the selection, so the arrows can't move them
+        let sel = unlocked(&items, &[0, 1, 2]);
+        assert_eq!(sel, vec![0, 2]);
+        let before = items[1].bbox();
+        for &i in &sel {
+            items[i].transform(&Affine::translate(ARROW_STEP, 0.0));
+        }
+        assert_eq!(items[1].bbox().min.x, before.min.x);
+        assert!((items[0].bbox().min.x - (-5.0 + ARROW_STEP)).abs() < 1e-9);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    Home,
+    Arrange,
+    Image,
+    View,
+    Shape,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Side {
+    Color,
+    Sewing,
+    Text,
+}
+
+/// What the left panel shows.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LeftTab {
+    Order,
+    Shapes,
+}
+
+/// Pixels of a library thumbnail picture (drawn at 52 px).
+const LIB_THUMB_PX: usize = 96;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Target {
+    Line,
+    Region,
+}
+
+enum Drag {
+    None,
+    Move { start: P, orig: Vec<(usize, Item)>, bmin: P },
+    Scale { handle: usize, bbox: BBox, orig: Vec<(usize, Item)> },
+    Rotate { center: P, a0: f64, orig: Vec<(usize, Item)> },
+    Box { start: P, cur: P },
+    Node { item: usize, sub: usize, node: usize, part: u8 },
+    NewShape { start: P, cur: P },
+    /// drawing with the pencil (the trail so far)
+    Pencil { pts: Vec<P> },
+    PenHandle,
+    Template { start: P, orig: P },
+    Guide { start: P, cur: P },
+    /// the knife's cutting line while it is dragged
+    Knife { start: P, cur: P },
+    /// moving one end of an orientation line (item, line, end 0/1, where it is now)
+    GuideEnd { item: usize, k: usize, end: usize, line: [P; 2] },
+    /// free-hand selection: objects, or points with the point tool
+    Lasso { pts: Vec<P>, nodes: bool },
+    /// a rectangle around points with the point tool
+    NodeBox { start: P, cur: P },
+    /// moving several picked points at once
+    Nodes { start: P, orig: Vec<((usize, usize, usize), Node)> },
+}
+
+/// Which arranged copy (or parallel lines) the Organizar dialog makes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ArrKind {
+    Mirror,
+    Line,
+    Grid,
+    Circle,
+    Floral,
+    Offset,
+}
+
+impl ArrKind {
+    fn title(self) -> &'static str {
+        match self {
+            ArrKind::Mirror => "Cópia espelhada",
+            ArrKind::Line => "Cópias em linha",
+            ArrKind::Grid => "Cópias em grade",
+            ArrKind::Circle => "Cópias em círculo",
+            ArrKind::Floral => "Padrão floral",
+            ArrKind::Offset => "Linhas paralelas",
+        }
+    }
+}
+
+/// Settings of the Organizar dialog (kept between uses).
+#[derive(Clone)]
+struct ArrangeDlg {
+    open: bool,
+    kind: ArrKind,
+    count: usize,
+    gap: f64,
+    angle: f64,
+    rows: usize,
+    cols: usize,
+    gap_y: f64,
+    rx: f64,
+    ry: f64,
+    turn: bool,
+    side: crate::arrange::Side,
+    petals: usize,
+    distance: f64,
+    weld: bool,
+    offset: f64,
+    lines: usize,
+    outward: bool,
+}
+
+impl Default for ArrangeDlg {
+    fn default() -> Self {
+        ArrangeDlg {
+            open: false,
+            kind: ArrKind::Line,
+            count: 3,
+            gap: 2.0,
+            angle: 0.0,
+            rows: 2,
+            cols: 3,
+            gap_y: 2.0,
+            rx: 30.0,
+            ry: 30.0,
+            turn: true,
+            side: crate::arrange::Side::Right,
+            petals: 6,
+            distance: 0.0,
+            weld: true,
+            offset: 2.0,
+            lines: 1,
+            outward: true,
+        }
+    }
+}
+
+struct Template {
+    tex: egui::TextureHandle,
+    aspect: f64,
+    center: P,
+    width_mm: f64,
+    opacity: f32,
+    visible: bool,
+}
+
+struct TraceDlg {
+    img: image::RgbaImage,
+    tex: egui::TextureHandle,
+    opts: trace::TraceOpts,
+    name: String,
+}
+
+struct Shot {
+    path: PathBuf,
+    frame: u32,
+    requested: bool,
+    result: Arc<Mutex<Option<Arc<egui::ColorImage>>>>,
+    /// frames spent waiting for the agent's first call (with --permitir-agente)
+    waited: u32,
+}
+
+pub struct App {
+    ctx: egui::Context,
+    items: Vec<Item>,
+    hoop: Hoop,
+    sel: Vec<usize>,
+    tool: Tool,
+    tab: Tab,
+    side: Side,
+    target: Target,
+    defaults: Sewing,
+    zoom: f32,
+    pan: Vec2,
+    fit_pending: bool,
+    cache: Cache,
+    runs: Vec<Run>,
+    stream: Vec<Cmd>,
+    dirty: bool,
+    undo: Vec<Vec<Item>>,
+    redo: Vec<Vec<Item>>,
+    clipboard: Vec<Item>,
+    drag: Drag,
+    pen: Vec<Node>,
+    node_sel: Option<(usize, usize, usize)>,
+    show_stitches: bool,
+    show_outlines: bool,
+    realistic: bool,
+    show_jumps: bool,
+    show_grid: bool,
+    snap: bool,
+    grid_mm: f64,
+    sim_pos: f64,
+    sim_playing: bool,
+    sim_speed: f32,
+    files: FileDialog,
+    trace_dlg: Option<TraceDlg>,
+    template: Option<Template>,
+    fonts: Vec<PathBuf>,
+    font_idx: usize,
+    text: String,
+    text_size: f64,
+    text_spacing: f64,
+    status: String,
+    doc_name: String,
+    project_path: Option<PathBuf>,
+    design_dlg: bool,
+    run_pick: usize,
+    shot: Option<Shot>,
+    cursor_mm: Option<P>,
+    attr_edit: bool,
+    fit_frames: u32,
+    /// dark editor theme
+    dark: bool,
+    /// pastes since the last copy (each lands a little further away)
+    paste_count: u32,
+    /// a copy was just dropped with the right button held: don't open the
+    /// right-click menu when that button comes up
+    ctx_suppress: bool,
+    /// where the right-click menu was opened (paste lands there)
+    menu_at: Option<P>,
+    /// a move would drop a copy (right button or Ctrl held)
+    copy_hint: bool,
+    /// the orientation line picked with the Orientação tool (object, line)
+    guide_sel: Option<(usize, usize)>,
+    /// the line under the mouse in the Sewing pane's list
+    guide_hover: Option<(usize, usize)>,
+    /// the live link to an AI agent (on while the person allows it)
+    agent: Option<crate::agent_link::Link>,
+    /// the agent's last tool call, shown in the status bar
+    agent_last: String,
+    /// Arquivo → Configurações window
+    settings_open: bool,
+    /// hoop for new designs (saved)
+    default_hoop: Hoop,
+    /// the AI prompt panel
+    ai: AiPanel,
+    /// select with a free-hand lasso instead of a rectangle
+    lasso: bool,
+    /// points picked together with the point tool (object, line, point)
+    nodes_sel: Vec<(usize, usize, usize)>,
+    /// typed size change, %
+    scale_pct: f64,
+    /// keep the proportions when typing a width or height
+    keep_ratio: bool,
+    /// typed rotation, degrees
+    rot_deg: f64,
+    /// arranged copies / parallel lines dialog
+    arr: ArrangeDlg,
+    /// screenshots: open the circle-copy window on the first frame
+    shot_circle: bool,
+    shot_select: bool,
+    /// the left panel: sewing order or the shape library
+    left_tab: LeftTab,
+    /// the shape library, read when its panel first opens
+    lib: Option<shapelib::Library>,
+    lib_query: String,
+    lib_cat: Option<String>,
+    /// longer side of shapes put from the library (mm)
+    lib_size: f64,
+    lib_thumbs: std::collections::HashMap<usize, egui::TextureHandle>,
+    /// a library shape being dragged towards the canvas
+    lib_drag: Option<usize>,
+    /// where the canvas was last frame (to put clicked shapes in its middle)
+    canvas_rect: Option<Rect>,
+    /// corner radius for new rectangles (mm, 0 = square corners)
+    corner_r: f64,
+    /// the arc tool: kind and angles (degrees, 0 = right, clockwise)
+    arc_kind: ArcKind,
+    arc_start: f64,
+    arc_end: f64,
+    /// the pencil closes the outline into a filled shape
+    pencil_close: bool,
+}
+
+/// The AI prompt panel: which agent, its command templates and the request.
+struct AiPanel {
+    open: bool,
+    kind: crate::assistant::AgentKind,
+    templates: [String; 4],
+    /// command lines for a follow-up in the same conversation ({sessao})
+    continues: [String; 4],
+    prompt: String,
+    context: bool,
+    lines: Arc<Mutex<Vec<String>>>,
+    job: Option<crate::assistant::Job>,
+    /// programs found on the PATH, per agent (checked when the panel opens)
+    found: [bool; 4],
+    /// the conversation the agent reported, so the next request continues it
+    session: Arc<Mutex<Option<String>>>,
+    /// which agent that conversation belongs to
+    session_kind: Option<crate::assistant::AgentKind>,
+}
+
+impl AiPanel {
+    fn load(s: &serde_json::Value) -> AiPanel {
+        use crate::assistant::{AgentKind, KINDS};
+        let kind = AgentKind::from_key(s.get("agente_ia").and_then(|v| v.as_str()).unwrap_or("claude"));
+        let templates = KINDS.map(|k| s.pointer(&format!("/comandos_ia/{}", k.key())).and_then(|v| v.as_str()).map(String::from).unwrap_or_else(|| k.default_template().to_string()));
+        let continues = KINDS.map(|k| s.pointer(&format!("/comandos_ia_continuar/{}", k.key())).and_then(|v| v.as_str()).map(String::from).unwrap_or_else(|| k.default_continue().to_string()));
+        AiPanel {
+            open: false,
+            kind,
+            templates,
+            continues,
+            prompt: String::new(),
+            context: s.get("contexto_ia").and_then(|v| v.as_bool()).unwrap_or(true),
+            lines: Default::default(),
+            job: None,
+            found: [false; 4],
+            session: Default::default(),
+            session_kind: None,
+        }
+    }
+
+    /// The conversation a new request would continue, if any.
+    fn current_session(&self) -> Option<String> {
+        if self.session_kind != Some(self.kind) || self.continues[Self::idx(self.kind)].trim().is_empty() {
+            return None;
+        }
+        self.session.lock().unwrap().clone()
+    }
+
+    fn new_conversation(&mut self) {
+        *self.session.lock().unwrap() = None;
+        self.session_kind = None;
+    }
+
+    fn idx(k: crate::assistant::AgentKind) -> usize {
+        crate::assistant::KINDS.iter().position(|x| *x == k).unwrap_or(0)
+    }
+
+    fn template(&self) -> &str {
+        &self.templates[Self::idx(self.kind)]
+    }
+
+    fn check_programs(&mut self) {
+        for (i, k) in crate::assistant::KINDS.into_iter().enumerate() {
+            let first = crate::assistant::split_words(&self.templates[i]).into_iter().next().unwrap_or_default();
+            self.found[i] = k.runs_here() && crate::assistant::find_program(&first).is_some();
+        }
+    }
+
+    fn save(&self) {
+        let mut cmds = serde_json::Map::new();
+        let mut conts = serde_json::Map::new();
+        for (i, k) in crate::assistant::KINDS.into_iter().enumerate() {
+            if self.templates[i] != k.default_template() {
+                cmds.insert(k.key().into(), serde_json::json!(self.templates[i]));
+            }
+            if self.continues[i] != k.default_continue() {
+                conts.insert(k.key().into(), serde_json::json!(self.continues[i]));
+            }
+        }
+        save_setting("agente_ia", self.kind.key());
+        save_setting("comandos_ia", serde_json::Value::Object(cmds));
+        save_setting("comandos_ia_continuar", serde_json::Value::Object(conts));
+        save_setting("contexto_ia", self.context);
+    }
+
+    fn say(&self, line: impl Into<String>) {
+        let mut v = self.lines.lock().unwrap();
+        v.push(line.into());
+        let n = v.len();
+        if n > crate::assistant::MAX_LINES {
+            v.drain(..n - crate::assistant::MAX_LINES);
+        }
+    }
+}
+
+/// Marks the computer clipboard text that holds copied objects.
+const CLIP_TAG: &str = "OpenStitch-objetos:";
+const SEL_BLUE: Color32 = Color32::from_rgb(30, 90, 220);
+
+/// Colours of the editor around the design (light or dark theme).
+#[derive(Clone, Copy)]
+struct Theme {
+    page_bg: Color32,
+    ribbon: Color32,
+    status: Color32,
+    sim: Color32,
+    fabric: Color32,
+    shadow: Color32,
+    grid: Color32,
+    axis: Color32,
+    border: Color32,
+    ruler_bg: Color32,
+    ruler_ink: Color32,
+    ruler_corner: Color32,
+    frame: Color32,
+    handle: Color32,
+    ink: Color32,
+    row_sel: Color32,
+}
+
+const LIGHT: Theme = Theme {
+    page_bg: Color32::from_rgb(192, 192, 192),
+    ribbon: Color32::from_rgb(236, 240, 246),
+    status: Color32::from_rgb(225, 229, 236),
+    sim: Color32::from_rgb(244, 246, 250),
+    fabric: Color32::WHITE,
+    shadow: Color32::from_gray(150),
+    grid: Color32::from_gray(170),
+    axis: Color32::from_gray(215),
+    border: Color32::from_gray(110),
+    ruler_bg: Color32::from_rgb(248, 248, 248),
+    ruler_ink: Color32::from_gray(80),
+    ruler_corner: Color32::from_rgb(232, 232, 232),
+    frame: Color32::from_gray(60),
+    handle: Color32::BLACK,
+    ink: Color32::BLACK,
+    row_sel: Color32::from_rgb(205, 222, 250),
+};
+
+const DARK: Theme = Theme {
+    page_bg: Color32::from_rgb(24, 25, 28),
+    ribbon: Color32::from_rgb(38, 40, 44),
+    status: Color32::from_rgb(32, 34, 38),
+    sim: Color32::from_rgb(42, 44, 48),
+    fabric: Color32::from_rgb(56, 58, 62),
+    shadow: Color32::from_rgb(10, 10, 12),
+    grid: Color32::from_gray(92),
+    axis: Color32::from_gray(76),
+    border: Color32::from_gray(110),
+    ruler_bg: Color32::from_rgb(34, 36, 40),
+    ruler_ink: Color32::from_gray(170),
+    ruler_corner: Color32::from_rgb(44, 46, 50),
+    frame: Color32::from_gray(200),
+    handle: Color32::from_gray(235),
+    ink: Color32::from_gray(235),
+    row_sel: Color32::from_rgb(40, 70, 130),
+};
+
+fn settings_file() -> Option<PathBuf> {
+    let base = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
+    Some(base.join("openstitch").join("settings.json"))
+}
+
+fn load_settings() -> serde_json::Value {
+    settings_file()
+        .and_then(|f| std::fs::read(f).ok())
+        .and_then(|d| serde_json::from_slice::<serde_json::Value>(&d).ok())
+        .filter(|v| v.is_object())
+        .unwrap_or_else(|| serde_json::json!({}))
+}
+
+/// Change one saved setting, keeping the others.
+fn save_setting(key: &str, value: impl Into<serde_json::Value>) {
+    if let Some(f) = settings_file() {
+        if let Some(dir) = f.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let mut v = load_settings();
+        v[key] = value.into();
+        let _ = std::fs::write(f, serde_json::to_string_pretty(&v).unwrap_or_default());
+    }
+}
+
+/// The saved hoop for new designs (130 × 180 mm unless changed).
+fn load_hoop(s: &serde_json::Value) -> Hoop {
+    let a = s.get("bastidor_padrao").and_then(|v| v.as_array());
+    let w = a.and_then(|a| a.first()).and_then(|v| v.as_f64()).filter(|v| (20.0..=1000.0).contains(v));
+    let h = a.and_then(|a| a.get(1)).and_then(|v| v.as_f64()).filter(|v| (20.0..=1000.0).contains(v));
+    match (w, h) {
+        (Some(w), Some(h)) => Hoop { w, h },
+        _ => Hoop { w: 130.0, h: 180.0 },
+    }
+}
+
+/// The saved theme choice (dark unless the person picked light).
+fn load_dark() -> bool {
+    load_settings().get("dark").and_then(|d| d.as_bool()).unwrap_or(true)
+}
+
+fn save_dark(dark: bool) {
+    save_setting("dark", dark);
+}
+
+fn c32(idx: u8) -> Color32 {
+    let c = threads::rgb(idx);
+    Color32::from_rgb(c[0], c[1], c[2])
+}
+
+fn shape_sew(items: &[Item], i: usize) -> Option<Sewing> {
+    if let Some(Body::Shape(s)) = items.get(i).map(|x| &x.body) {
+        Some(s.sew.clone())
+    } else {
+        None
+    }
+}
+
+impl App {
+    pub fn new(cc: &eframe::CreationContext<'_>, screenshot: Option<PathBuf>) -> Self {
+        let dark = load_dark();
+        cc.egui_ctx.set_visuals(if dark { egui::Visuals::dark() } else { egui::Visuals::light() });
+        install_symbol_fonts(&cc.egui_ctx);
+        let fonts = text::find_fonts();
+        let font_idx = fonts
+            .iter()
+            .position(|p| p.file_name().map_or(false, |n| n.to_string_lossy().to_lowercase().contains("sans-bold")))
+            .or_else(|| fonts.iter().position(|p| p.to_string_lossy().to_lowercase().contains("sans")))
+            .unwrap_or(0);
+        let settings = load_settings();
+        let agent_on = screenshot.is_none() && settings.get("agente").and_then(|v| v.as_bool()).unwrap_or(false);
+        let default_hoop = load_hoop(&settings);
+        let mut app = App {
+            ctx: cc.egui_ctx.clone(),
+            items: sample_design(),
+            hoop: default_hoop,
+            sel: vec![0],
+            tool: Tool::Select,
+            tab: Tab::Home,
+            side: Side::Sewing,
+            target: Target::Region,
+            defaults: Sewing::default(),
+            zoom: 3.0,
+            pan: Vec2::ZERO,
+            fit_pending: true,
+            cache: Cache::default(),
+            runs: Vec::new(),
+            stream: Vec::new(),
+            dirty: true,
+            undo: Vec::new(),
+            redo: Vec::new(),
+            clipboard: Vec::new(),
+            drag: Drag::None,
+            pen: Vec::new(),
+            node_sel: None,
+            show_stitches: true,
+            show_outlines: false,
+            realistic: true,
+            show_jumps: false,
+            show_grid: true,
+            snap: false,
+            grid_mm: 10.0,
+            sim_pos: f64::MAX,
+            sim_playing: false,
+            sim_speed: 400.0,
+            files: FileDialog::new(),
+            trace_dlg: None,
+            template: None,
+            fonts,
+            font_idx,
+            text: "Bordado".into(),
+            text_size: 12.0,
+            text_spacing: 0.5,
+            status: "Pronto".into(),
+            doc_name: "Sem título".into(),
+            project_path: None,
+            design_dlg: false,
+            run_pick: 0,
+            shot: screenshot.map(|path| Shot { path, frame: 0, requested: false, result: Arc::new(Mutex::new(None)), waited: 0 }),
+            cursor_mm: None,
+            attr_edit: false,
+            fit_frames: 0,
+            dark,
+            paste_count: 0,
+            ctx_suppress: false,
+            menu_at: None,
+            copy_hint: false,
+            guide_sel: None,
+            guide_hover: None,
+            agent: None,
+            agent_last: String::new(),
+            settings_open: false,
+            default_hoop,
+            ai: AiPanel::load(&settings),
+            lasso: false,
+            nodes_sel: Vec::new(),
+            scale_pct: 100.0,
+            keep_ratio: true,
+            rot_deg: 0.0,
+            arr: ArrangeDlg::default(),
+            shot_circle: false,
+            shot_select: false,
+            left_tab: LeftTab::Order,
+            lib: None,
+            lib_query: String::new(),
+            lib_cat: None,
+            lib_size: shapelib::DEFAULT_SIZE_MM,
+            lib_thumbs: Default::default(),
+            lib_drag: None,
+            canvas_rect: None,
+            corner_r: 0.0,
+            arc_kind: ArcKind::Fan,
+            arc_start: 180.0,
+            arc_end: 0.0,
+            pencil_close: false,
+        };
+        if agent_on {
+            app.start_agent();
+        }
+        // for screenshots of the windows: OPENSTITCH_ABRIR=assistente,configuracoes
+        if let Ok(v) = std::env::var("OPENSTITCH_ABRIR") {
+            app.ai.open = v.contains("assistente");
+            app.settings_open = v.contains("configuracoes");
+            if v.contains("organizar") {
+                app.tab = Tab::Arrange;
+            }
+            if v.contains("forma") && !v.contains("formas") {
+                app.tab = Tab::Shape;
+            }
+            // the shape library panel
+            if v.contains("formas") {
+                app.left_tab = LeftTab::Shapes;
+            }
+            // the first object selected, to show its side panel
+            app.shot_select = v.contains("selecionar");
+            // the last object selected with the circle-copy window open (after
+            // the files given on the command line are opened)
+            app.shot_circle = v.contains("circulo");
+            app.ai.check_programs();
+        }
+        app
+    }
+
+    // ------------------------------------------------------------ AI agent link
+
+    /// Allow the agent for this run only (`--permitir-agente`), without saving.
+    pub fn allow_agent_now(&mut self) {
+        self.start_agent();
+    }
+
+    /// Allow (or stop) an AI agent driving this window. Saved for next time.
+    fn set_agent(&mut self, on: bool) {
+        save_setting("agente", on);
+        if on {
+            self.start_agent();
+        } else {
+            self.agent = None;
+            self.status = "Agente de IA desligado".into();
+        }
+    }
+
+    fn start_agent(&mut self) {
+        // closing the old link first frees the channel for the new one
+        self.agent = None;
+        let ctx = self.ctx.clone();
+        match crate::agent_link::Link::start(crate::agent_link::socket_path(), move || ctx.request_repaint()) {
+            Ok(l) => {
+                self.agent = Some(l);
+                self.status = "Agente de IA permitido: o que ele fizer aparece aqui e pode ser desfeito com Ctrl+Z".into();
+            }
+            Err(e) => self.status = format!("Agente de IA: {e}"),
+        }
+    }
+
+    /// Run the tool calls the agent sent since the last frame.
+    fn agent_step(&mut self) {
+        let Some(link) = &self.agent else { return };
+        let reqs: Vec<crate::agent_link::Request> = link.requests.try_iter().collect();
+        for req in reqs {
+            let res = self.agent_run(&req.name, &req.args);
+            let _ = req.reply.send(res);
+        }
+    }
+
+    /// One agent tool call on this window's design: it enters undo like any
+    /// edit, and new objects come out selected.
+    fn agent_run(&mut self, name: &str, args: &serde_json::Value) -> serde_json::Value {
+        self.agent_last = name.to_string();
+        self.status = format!("Agente de IA: {name}");
+        if name == "desfazer" {
+            if self.undo.is_empty() {
+                return crate::agent_link::error("nada para desfazer");
+            }
+            self.undo();
+            return serde_json::json!({"content": [{"type": "text", "text": format!("Desfeito na janela. O desenho tem {} objeto(s).", self.items.len())}], "isError": false});
+        }
+        let sig = |items: &[Item]| items.iter().map(|i| (i.rev, i.group, i.visible, i.name.clone())).collect::<Vec<_>>();
+        let before = sig(&self.items);
+        let old_len = self.items.len();
+        let old = self.items.clone();
+        let mut srv = crate::mcp::Server::with_doc(std::mem::take(&mut self.items), self.hoop, self.doc_name.clone());
+        let res = srv.call_result(name, args);
+        let (items, hoop, doc_name) = srv.into_doc();
+        if sig(&items) != before || hoop != self.hoop || doc_name != self.doc_name {
+            self.items = old;
+            self.checkpoint();
+            self.items = items;
+            self.hoop = hoop;
+            self.doc_name = doc_name;
+            self.sel = if self.items.len() > old_len && name != "abrir" && name != "novo_desenho" { (old_len..self.items.len()).collect() } else { self.sel.iter().copied().filter(|&i| i < self.items.len()).collect() };
+            self.node_sel = None;
+            self.guide_sel = None;
+            self.drag = Drag::None;
+            if matches!(name, "novo_desenho" | "abrir") {
+                self.fit_pending = true;
+            }
+            self.changed();
+        } else {
+            self.items = items;
+        }
+        res
+    }
+
+    fn theme(&self) -> Theme {
+        if self.dark {
+            DARK
+        } else {
+            LIGHT
+        }
+    }
+
+    fn set_dark(&mut self, dark: bool) {
+        self.dark = dark;
+        self.ctx.set_visuals(if dark { egui::Visuals::dark() } else { egui::Visuals::light() });
+        save_dark(dark);
+    }
+
+    // ------------------------------------------------------------ document ops
+
+    fn checkpoint(&mut self) {
+        self.undo.push(self.items.clone());
+        if self.undo.len() > 100 {
+            self.undo.remove(0);
+        }
+        self.redo.clear();
+    }
+
+    fn changed(&mut self) {
+        self.dirty = true;
+    }
+
+    fn undo(&mut self) {
+        if let Some(prev) = self.undo.pop() {
+            self.redo.push(std::mem::replace(&mut self.items, prev));
+            self.sel.retain(|i| *i < self.items.len());
+            self.node_sel = None;
+            self.changed();
+        }
+    }
+
+    fn redo(&mut self) {
+        if let Some(next) = self.redo.pop() {
+            self.undo.push(std::mem::replace(&mut self.items, next));
+            self.sel.retain(|i| *i < self.items.len());
+            self.node_sel = None;
+            self.changed();
+        }
+    }
+
+    fn delete_selected(&mut self) {
+        if self.sel.is_empty() {
+            return;
+        }
+        self.checkpoint();
+        let mut s = self.sel.clone();
+        s.sort_unstable();
+        s.dedup();
+        for i in s.into_iter().rev() {
+            if i < self.items.len() {
+                self.items.remove(i);
+            }
+        }
+        self.sel.clear();
+        self.node_sel = None;
+        self.changed();
+    }
+
+    fn sorted_sel(&self) -> Vec<usize> {
+        let mut s: Vec<usize> = self.sel.iter().copied().filter(|i| *i < self.items.len()).collect();
+        s.sort_unstable();
+        s.dedup();
+        s
+    }
+
+    /// Copy the selection to the editor's clipboard and to the computer's,
+    /// so Ctrl+V always has something to paste (also in another window).
+    fn copy(&mut self) {
+        let items: Vec<Item> = self.sorted_sel().into_iter().map(|i| self.items[i].clone()).collect();
+        if items.is_empty() {
+            return;
+        }
+        self.status = format!("{} objeto(s) copiado(s)", items.len());
+        if let Ok(js) = serde_json::to_string(&items) {
+            self.ctx.copy_text(format!("{CLIP_TAG}{js}"));
+        }
+        self.clipboard = items;
+        self.paste_count = 0;
+    }
+
+    /// Paste from the computer's clipboard text when it holds objects copied
+    /// here; otherwise from the editor's own clipboard.
+    fn paste_text(&mut self, text: &str) {
+        if let Some(js) = text.strip_prefix(CLIP_TAG) {
+            if let Ok(items) = serde_json::from_str::<Vec<Item>>(js) {
+                if !items.is_empty() && !self.clipboard_matches(&items) {
+                    self.clipboard = items;
+                    self.paste_count = 0;
+                }
+            }
+        }
+        self.paste(None);
+    }
+
+    fn clipboard_matches(&self, items: &[Item]) -> bool {
+        items.len() == self.clipboard.len() && items.iter().zip(&self.clipboard).all(|(a, b)| a.name == b.name)
+    }
+
+    /// Give copies their own groups, so they don't join the originals'.
+    fn regroup(&self, items: &mut [Item]) {
+        let mut next = self.items.iter().filter_map(|i| i.group).max().unwrap_or(0) + 1;
+        let mut map: Vec<(u32, u32)> = Vec::new();
+        for it in items.iter_mut() {
+            if let Some(g) = it.group {
+                let n = match map.iter().find(|m| m.0 == g) {
+                    Some(m) => m.1,
+                    None => {
+                        map.push((g, next));
+                        next += 1;
+                        next - 1
+                    }
+                };
+                it.group = Some(n);
+            }
+        }
+    }
+
+    /// Paste the clipboard: at a point (the right-click spot), or a little
+    /// further down-right each time.
+    fn paste(&mut self, at: Option<P>) {
+        if self.clipboard.is_empty() {
+            self.status = "Nada para colar: copie um objeto antes (Ctrl+C)".into();
+            return;
+        }
+        self.paste_count += 1;
+        let mut items = self.clipboard.clone();
+        let t = match at {
+            Some(q) => {
+                let mut b = BBox::empty();
+                for it in &items {
+                    b.union(&it.bbox());
+                }
+                let c = if b.is_valid() { b.center() } else { q };
+                Affine::translate(q.x - c.x, q.y - c.y)
+            }
+            None => {
+                let o = 5.0 * self.paste_count as f64;
+                Affine::translate(o, o)
+            }
+        };
+        for it in &mut items {
+            it.transform(&t);
+        }
+        self.regroup(&mut items);
+        self.checkpoint();
+        let start = self.items.len();
+        let n = items.len();
+        self.items.extend(items);
+        self.sel = (start..self.items.len()).collect();
+        self.tool = Tool::Select;
+        self.status = format!("{n} objeto(s) colado(s)");
+        self.changed();
+    }
+
+    /// A copy of the selection, a little down-right (keeps the clipboard).
+    fn duplicate(&mut self) {
+        let mut items: Vec<Item> = self.sorted_sel().into_iter().map(|i| self.items[i].clone()).collect();
+        if items.is_empty() {
+            return;
+        }
+        for it in &mut items {
+            it.transform(&Affine::translate(5.0, 5.0));
+        }
+        self.regroup(&mut items);
+        self.checkpoint();
+        let start = self.items.len();
+        self.items.extend(items);
+        self.sel = (start..self.items.len()).collect();
+        self.status = "Duplicado".into();
+        self.changed();
+    }
+
+    /// Paste the sewing settings of the first copied shape onto the selected shapes.
+    fn paste_attributes(&mut self) {
+        let Some(sew) = self.clipboard.iter().find_map(|it| if let Body::Shape(s) = &it.body { Some(s.sew.clone()) } else { None }) else {
+            self.status = "Copie primeiro uma forma para colar os atributos".into();
+            return;
+        };
+        let shapes = self.selected_shapes();
+        if shapes.is_empty() {
+            return;
+        }
+        self.checkpoint();
+        for i in shapes {
+            if let Body::Shape(s) = &mut self.items[i].body {
+                s.sew = sew.clone();
+            }
+            self.items[i].touch();
+        }
+        self.status = "Atributos de costura colados".into();
+        self.changed();
+    }
+
+    // ------------------------------------------------------------ manual direction
+
+    fn closed_rings(sh: &Shape) -> Vec<Vec<P>> {
+        sh.flat().into_iter().filter(|(v, c)| *c && v.len() >= 3).map(|(v, _)| v).collect()
+    }
+
+    /// The object an orientation line belongs to: a selected shape it crosses,
+    /// else the topmost shape it crosses.
+    fn guide_target(&self, a: P, b: P) -> Option<usize> {
+        let crosses = |i: usize| matches!(&self.items[i].body, Body::Shape(sh) if self.items[i].visible && crate::guided::guide_crosses(&Self::closed_rings(sh), a, b));
+        let sel = self.selected_shapes();
+        sel.iter().rev().copied().find(|&i| crosses(i)).or_else(|| (0..self.items.len()).rev().find(|&i| crosses(i)))
+    }
+
+    /// Why a line from `a` to `b` can't be added (or moved there): it doesn't
+    /// cross an object, or it crosses / lies on another line of that object.
+    /// `skip` leaves out the line being moved.
+    fn guide_problem(&self, a: P, b: P, skip: Option<(usize, usize)>) -> Option<String> {
+        let Some(i) = self.guide_target(a, b) else {
+            return Some("atravesse o objeto de borda a borda".into());
+        };
+        if let Body::Shape(sh) = &self.items[i].body {
+            let others: Vec<[P; 2]> = sh.guides.iter().enumerate().filter(|(k, _)| skip != Some((i, *k))).map(|(_, g)| *g).collect();
+            if let Some(why) = crate::guided::guide_conflict(&Self::closed_rings(sh), &others, a, b) {
+                return Some(why.into());
+            }
+        }
+        None
+    }
+
+    /// The line (object, index) still exists?
+    fn guide_ok(&self, g: Option<(usize, usize)>) -> Option<(usize, usize)> {
+        let (i, k) = g?;
+        match self.items.get(i).map(|x| &x.body) {
+            Some(Body::Shape(sh)) if k < sh.guides.len() && self.sel.contains(&i) => Some((i, k)),
+            _ => None,
+        }
+    }
+
+    fn add_guide(&mut self, a: P, b: P) {
+        let Some(i) = self.guide_target(a, b) else {
+            self.status = "A linha precisa atravessar o objeto de uma borda à outra (começar e terminar fora dele)".into();
+            return;
+        };
+        if let Some(why) = self.guide_problem(a, b, None) {
+            self.status = format!("Linha não adicionada: {why}");
+            return;
+        }
+        self.checkpoint();
+        let mut count = 0;
+        if let Body::Shape(sh) = &mut self.items[i].body {
+            sh.guides.push([a, b]);
+            sh.sew.dir_mode = DirMode::Manual;
+            if sh.sew.fill == FillKind::None {
+                sh.sew.fill = FillKind::Tatami;
+            }
+            // the first line also sets the angle used for the underlay
+            sh.sew.fill_angle = crate::guided::guide_angle(&sh.guides[0]);
+            count = sh.guides.len();
+        }
+        self.items[i].touch();
+        if !self.sel.contains(&i) {
+            self.sel = vec![i];
+        }
+        self.status = format!("Linha de orientação a {:.0}° adicionada ({count} no objeto)", crate::guided::guide_angle(&[a, b]));
+        self.changed();
+    }
+
+    fn clear_guides(&mut self) {
+        let shapes = self.selected_shapes();
+        if shapes.is_empty() {
+            return;
+        }
+        self.checkpoint();
+        for i in shapes {
+            if let Body::Shape(sh) = &mut self.items[i].body {
+                sh.guides.clear();
+            }
+            self.items[i].touch();
+        }
+        self.status = "Linhas de orientação apagadas".into();
+        self.changed();
+    }
+
+    /// The orientation line of a selected shape within 8 px of a screen point:
+    /// (object, line, distance).
+    fn guide_near(&self, rect: Rect, s: Pos2) -> Option<(usize, usize, f32)> {
+        let mut best: Option<(usize, usize, f32)> = None;
+        for i in self.selected_shapes() {
+            if let Body::Shape(sh) = &self.items[i].body {
+                for (k, g) in sh.guides.iter().enumerate() {
+                    let (a, b) = (self.w2s(rect, g[0]), self.w2s(rect, g[1]));
+                    let ab = b - a;
+                    let t = ((s - a).dot(ab) / ab.length_sq().max(1e-6)).clamp(0.0, 1.0);
+                    let d = (a + ab * t).distance(s);
+                    if d < 8.0 && best.map_or(true, |x| d < x.2) {
+                        best = Some((i, k, d));
+                    }
+                }
+            }
+        }
+        best
+    }
+
+    /// Delete one orientation line.
+    fn delete_guide(&mut self, i: usize, k: usize) {
+        let Some(Body::Shape(sh)) = self.items.get(i).map(|x| &x.body) else { return };
+        if k >= sh.guides.len() {
+            return;
+        }
+        self.checkpoint();
+        let mut left = 0;
+        if let Body::Shape(sh) = &mut self.items[i].body {
+            sh.guides.remove(k);
+            if let Some(g) = sh.guides.first() {
+                sh.sew.fill_angle = crate::guided::guide_angle(g);
+            }
+            left = sh.guides.len();
+        }
+        self.items[i].touch();
+        self.guide_sel = None;
+        self.guide_hover = None;
+        self.status = format!("Linha de orientação {} apagada ({left} restante(s))", k + 1);
+        self.changed();
+    }
+
+    /// Remove the orientation line of a selected shape nearest a screen point.
+    fn remove_guide_near(&mut self, rect: Rect, s: Pos2) -> bool {
+        let Some((i, k, _)) = self.guide_near(rect, s) else { return false };
+        self.delete_guide(i, k);
+        true
+    }
+
+    /// Finish moving one end of a line: keep it if it still crosses the
+    /// object and doesn't run into another line, else put it back.
+    fn finish_guide_end(&mut self, i: usize, k: usize, new: [P; 2]) {
+        let Some(Body::Shape(sh)) = self.items.get(i).map(|x| &x.body) else { return };
+        let Some(orig) = sh.guides.get(k).copied() else { return };
+        if new[0].dist(orig[0]) + new[1].dist(orig[1]) < 1e-6 {
+            return;
+        }
+        let problem = match self.guide_problem(new[0], new[1], Some((i, k))) {
+            None if self.guide_target(new[0], new[1]) != Some(i) => Some("a linha passaria para outro objeto".to_string()),
+            p => p,
+        };
+        if let Some(why) = problem {
+            self.status = format!("Linha não alterada: {why}");
+            return;
+        }
+        self.checkpoint();
+        if let Body::Shape(sh) = &mut self.items[i].body {
+            sh.guides[k] = new;
+            sh.sew.fill_angle = crate::guided::guide_angle(&sh.guides[0]);
+        }
+        self.items[i].touch();
+        self.status = format!("Linha {} agora a {:.0}°", k + 1, crate::guided::guide_angle(&new));
+        self.changed();
+    }
+
+    // ------------------------------------------------------------ groups
+
+    /// Indices of the objects that go with `i` (its whole group).
+    fn members(&self, i: usize) -> Vec<usize> {
+        match self.items.get(i).and_then(|x| x.group) {
+            Some(g) => (0..self.items.len()).filter(|&j| self.items[j].group == Some(g)).collect(),
+            None => vec![i],
+        }
+    }
+
+    fn expand_groups(&mut self) {
+        let mut out = Vec::new();
+        for &i in &self.sel {
+            for m in self.members(i) {
+                if !out.contains(&m) {
+                    out.push(m);
+                }
+            }
+        }
+        self.sel = out;
+    }
+
+    fn group_selected(&mut self) {
+        let s = self.sorted_sel();
+        if s.len() < 2 {
+            self.status = "Selecione dois ou mais objetos para agrupar".into();
+            return;
+        }
+        self.checkpoint();
+        let id = self.items.iter().filter_map(|i| i.group).max().unwrap_or(0) + 1;
+        for &i in &s {
+            self.items[i].group = Some(id);
+        }
+        self.status = format!("{} objetos agrupados", s.len());
+        self.changed();
+    }
+
+    /// Ungroup; a single stitch object with several colours is split by colour.
+    fn ungroup_selected(&mut self) {
+        let s = self.sorted_sel();
+        if s.iter().any(|&i| self.items[i].group.is_some()) {
+            self.checkpoint();
+            for &i in &s {
+                self.items[i].group = None;
+            }
+            self.status = "Desagrupado: cada objeto pode ser editado sozinho".into();
+            self.changed();
+        } else if s.iter().any(|&i| matches!(&self.items[i].body, Body::Stitches(r) if r.len() > 1)) {
+            self.divide_by_color();
+        } else {
+            self.status = "Nada para desagrupar".into();
+        }
+    }
+
+    /// Split each selected stitch object into one object per colour block.
+    fn divide_by_color(&mut self) {
+        let s = self.sorted_sel();
+        let plan: Vec<usize> = s.into_iter().filter(|&i| matches!(&self.items[i].body, Body::Stitches(r) if r.len() > 1)).collect();
+        if plan.is_empty() {
+            self.status = "Selecione um bordado com várias cores".into();
+            return;
+        }
+        self.checkpoint();
+        let mut new_sel: Vec<usize> = Vec::new();
+        for &i in plan.iter().rev() {
+            let Body::Stitches(runs) = &self.items[i].body else { continue };
+            let base = self.items[i].name.clone();
+            let vis = self.items[i].visible;
+            let parts: Vec<Item> = runs
+                .iter()
+                .enumerate()
+                .map(|(k, r)| {
+                    let mut it = Item::stitches(format!("{base} {} ({})", k + 1, threads::name(r.color)), vec![r.clone()]);
+                    it.visible = vis;
+                    it
+                })
+                .collect();
+            let n = parts.len();
+            self.items.splice(i..i + 1, parts);
+            for x in new_sel.iter_mut() {
+                *x += n - 1;
+            }
+            new_sel.extend(i..i + n);
+        }
+        self.status = format!("Dividido em {} objetos por cor", new_sel.len());
+        self.sel = new_sel;
+        self.changed();
+    }
+
+    // ------------------------------------------------------------ arrange
+
+    /// Selected objects as units that move together (a group is one unit).
+    fn sel_units(&self) -> Vec<Vec<usize>> {
+        let mut units: Vec<Vec<usize>> = Vec::new();
+        for i in self.sorted_sel() {
+            if units.iter().any(|u| u.contains(&i)) {
+                continue;
+            }
+            let m: Vec<usize> = self.members(i).into_iter().filter(|j| self.sel.contains(j)).collect();
+            units.push(if m.is_empty() { vec![i] } else { m });
+        }
+        units
+    }
+
+    /// 0 left, 1 centre, 2 right, 3 top, 4 middle, 5 bottom.
+    fn align(&mut self, how: u8) {
+        let units = self.sel_units();
+        if units.len() < 2 {
+            self.status = "Selecione dois ou mais objetos para alinhar".into();
+            return;
+        }
+        let all = self.sel_bbox();
+        self.checkpoint();
+        for u in units {
+            let mut b = BBox::empty();
+            for &i in &u {
+                b.union(&self.items[i].bbox());
+            }
+            let (dx, dy) = match how {
+                0 => (all.min.x - b.min.x, 0.0),
+                1 => (all.center().x - b.center().x, 0.0),
+                2 => (all.max.x - b.max.x, 0.0),
+                3 => (0.0, all.min.y - b.min.y),
+                4 => (0.0, all.center().y - b.center().y),
+                _ => (0.0, all.max.y - b.max.y),
+            };
+            for &i in &u {
+                self.items[i].transform(&Affine::translate(dx, dy));
+            }
+        }
+        self.changed();
+    }
+
+    /// Sewing order: 0 sew first, 1 earlier, 2 later, 3 sew last.
+    fn order_move(&mut self, how: u8) {
+        let s = self.sorted_sel();
+        if s.is_empty() {
+            return;
+        }
+        self.checkpoint();
+        match how {
+            0 | 3 => {
+                let mut picked = Vec::new();
+                for &i in s.iter().rev() {
+                    picked.push(self.items.remove(i));
+                }
+                picked.reverse();
+                let n = picked.len();
+                if how == 0 {
+                    self.items.splice(0..0, picked);
+                    self.sel = (0..n).collect();
+                } else {
+                    let start = self.items.len();
+                    self.items.extend(picked);
+                    self.sel = (start..start + n).collect();
+                }
+            }
+            1 => {
+                let mut sel = s.clone();
+                for k in 0..sel.len() {
+                    let i = sel[k];
+                    if i > 0 && !sel.contains(&(i - 1)) {
+                        self.items.swap(i, i - 1);
+                        sel[k] = i - 1;
+                    }
+                }
+                self.sel = sel;
+            }
+            _ => {
+                let mut sel = s.clone();
+                for k in (0..sel.len()).rev() {
+                    let i = sel[k];
+                    if i + 1 < self.items.len() && !sel.contains(&(i + 1)) {
+                        self.items.swap(i, i + 1);
+                        sel[k] = i + 1;
+                    }
+                }
+                self.sel = sel;
+            }
+        }
+        self.changed();
+    }
+
+    fn transform_selected(&mut self, t: Affine) {
+        if self.sel.is_empty() {
+            return;
+        }
+        self.checkpoint();
+        for &i in &self.sel {
+            if let Some(it) = self.items.get_mut(i) {
+                it.transform(&t);
+            }
+        }
+        self.changed();
+    }
+
+    fn sel_bbox(&self) -> BBox {
+        let mut b = BBox::empty();
+        for &i in &self.sel {
+            if let Some(it) = self.items.get(i) {
+                b.union(&it.bbox());
+            }
+        }
+        b
+    }
+
+    fn add_items(&mut self, mut new: Vec<Item>, fit: bool) {
+        if new.is_empty() {
+            return;
+        }
+        self.checkpoint();
+        let mut b = BBox::empty();
+        for it in &new {
+            b.union(&it.bbox());
+        }
+        if b.is_valid() && fit {
+            let c = b.center();
+            let s = ((self.hoop.w * 0.9) / b.w().max(0.1)).min((self.hoop.h * 0.9) / b.h().max(0.1)).min(1.0);
+            let t = Affine { a: s, b: 0.0, c: 0.0, d: s, e: -c.x * s, f: -c.y * s };
+            for it in &mut new {
+                it.transform(&t);
+            }
+        }
+        let start = self.items.len();
+        self.items.extend(new);
+        self.sel = (start..self.items.len()).collect();
+        self.tool = Tool::Select;
+        self.changed();
+    }
+
+    fn new_doc(&mut self) {
+        self.checkpoint();
+        self.items.clear();
+        self.sel.clear();
+        self.node_sel = None;
+        self.doc_name = "Sem título".into();
+        self.project_path = None;
+        if self.hoop != self.default_hoop {
+            self.hoop = self.default_hoop;
+            self.fit_pending = true;
+        }
+        self.changed();
+    }
+
+    fn rebuild(&mut self) {
+        if !self.dirty {
+            return;
+        }
+        self.runs = stitch::build_runs(&self.items, &mut self.cache);
+        self.stream = stitch::to_stream(&self.runs);
+        if !self.sim_playing {
+            self.sim_pos = f64::MAX;
+        }
+        self.dirty = false;
+    }
+
+    fn selected_shapes(&self) -> Vec<usize> {
+        self.sel.iter().copied().filter(|i| matches!(self.items.get(*i).map(|x| &x.body), Some(Body::Shape(_)))).collect()
+    }
+
+    /// Copy the fields that changed between `old` and `new` to every selected shape.
+    fn apply_sewing(&mut self, old: &Sewing, new: &Sewing, undo_step: bool) {
+        let shapes = self.selected_shapes();
+        if shapes.is_empty() {
+            self.defaults = new.clone();
+            return;
+        }
+        if undo_step {
+            self.checkpoint();
+        }
+        for i in shapes {
+            if let Body::Shape(s) = &mut self.items[i].body {
+                let d = &mut s.sew;
+                macro_rules! upd {
+                    ($($f:ident),*) => {
+                        $( if old.$f != new.$f { d.$f = new.$f; } )*
+                    };
+                }
+                upd!(line, line_color, fill, fill_color, run_pitch, satin_width, satin_density, fill_density, fill_angle, fill_stitch_len, underlay, pull_comp, dir_mode, skip_under);
+            }
+            self.items[i].touch();
+        }
+        self.defaults = new.clone();
+        self.changed();
+    }
+
+    // ------------------------------------------------------------ files
+
+    pub fn open_file(&mut self, path: PathBuf) {
+        self.items.clear();
+        self.sel.clear();
+        self.open_path(path);
+        self.undo.clear();
+    }
+
+    fn open_path(&mut self, path: PathBuf) {
+        let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+        let name = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "importado".into());
+        let data = match std::fs::read(&path) {
+            Ok(d) => d,
+            Err(e) => {
+                self.status = format!("Não foi possível ler {}: {e}", path.display());
+                return;
+            }
+        };
+        match ext.as_str() {
+            "pes" | "pec" => match pes::read_pes(&data) {
+                Ok(l) => {
+                    let n: usize = l.runs.iter().map(|r| r.segs.iter().map(|s| s.len()).sum::<usize>()).sum();
+                    self.status = format!("Bordado {} aberto: {} pontos, {} cores", l.version, n, l.runs.len());
+                    let first = self.items.is_empty();
+                    // one object per colour block, grouped (Ctrl+Shift+G ungroups)
+                    let gid = self.items.iter().filter_map(|i| i.group).max().unwrap_or(0) + 1;
+                    let multi = l.runs.len() > 1;
+                    let parts: Vec<Item> = l
+                        .runs
+                        .into_iter()
+                        .enumerate()
+                        .map(|(k, r)| {
+                            let label = if multi { format!("{name} {} ({})", k + 1, threads::name(r.color)) } else { name.clone() };
+                            let mut it = Item::stitches(label, vec![r]);
+                            it.group = multi.then_some(gid);
+                            it
+                        })
+                        .collect();
+                    self.add_items(parts, false);
+                    if first {
+                        self.doc_name = name;
+                    }
+                    self.fit_pending = true;
+                }
+                Err(e) => self.status = format!("Erro no PES: {e}"),
+            },
+            "svg" => match svgimp::import(&data) {
+                Ok(items) => {
+                    self.status = format!("SVG importado: {} formas", items.len());
+                    self.add_items(items, true);
+                }
+                Err(e) => self.status = format!("Erro no SVG: {e}"),
+            },
+            "png" | "jpg" | "jpeg" => match image::load_from_memory(&data) {
+                Ok(img) => {
+                    let rgba = img.to_rgba8();
+                    let tex = self.make_texture(&rgba, "trace");
+                    let aspect = rgba.height() as f64 / rgba.width().max(1) as f64;
+                    let mut opts = trace::TraceOpts::default();
+                    opts.width_mm = (self.hoop.w * 0.8).min(self.hoop.h * 0.8 / aspect.max(0.01)).round();
+                    self.trace_dlg = Some(TraceDlg { img: rgba, tex, opts, name });
+                }
+                Err(e) => self.status = format!("Erro na imagem: {e}"),
+            },
+            "bordado" | "json" => match serde_json::from_slice::<Project>(&data) {
+                Ok(p) => {
+                    self.checkpoint();
+                    self.items = p.items;
+                    for it in &mut self.items {
+                        it.touch();
+                    }
+                    self.hoop = p.hoop;
+                    self.sel.clear();
+                    self.doc_name = name;
+                    self.project_path = Some(path.clone());
+                    self.fit_pending = true;
+                    self.changed();
+                    self.status = format!("Projeto aberto: {}", path.display());
+                }
+                Err(e) => self.status = format!("Erro no projeto: {e}"),
+            },
+            _ => self.status = "Tipo de arquivo não suportado".into(),
+        }
+    }
+
+    fn make_texture(&self, img: &image::RgbaImage, name: &str) -> egui::TextureHandle {
+        let max = 1600;
+        let img = if img.width() > max || img.height() > max {
+            let s = max as f64 / img.width().max(img.height()) as f64;
+            image::imageops::resize(img, ((img.width() as f64 * s) as u32).max(1), ((img.height() as f64 * s) as u32).max(1), image::imageops::FilterType::Triangle)
+        } else {
+            img.clone()
+        };
+        let ci = egui::ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], img.as_raw());
+        self.ctx.load_texture(name, ci, egui::TextureOptions::LINEAR)
+    }
+
+    fn save_to(&mut self, purpose: Purpose, path: PathBuf) {
+        self.rebuild();
+        let res = match purpose {
+            Purpose::SaveProject => {
+                let p = Project { format: "bordado-1".into(), hoop: self.hoop, items: self.items.clone() };
+                serde_json::to_vec_pretty(&p).map_err(|e| e.to_string()).and_then(|d| std::fs::write(&path, d).map_err(|e| e.to_string()))
+            }
+            Purpose::ExportPes => std::fs::write(&path, pes::write_pes(&self.runs, &self.doc_name)).map_err(|e| e.to_string()),
+            Purpose::ExportPec => std::fs::write(&path, pes::write_pec(&self.runs, &self.doc_name)).map_err(|e| e.to_string()),
+            _ => Ok(()),
+        };
+        match res {
+            Ok(()) => {
+                if purpose == Purpose::SaveProject {
+                    self.project_path = Some(path.clone());
+                    if let Some(s) = path.file_stem() {
+                        self.doc_name = s.to_string_lossy().to_string();
+                    }
+                }
+                self.status = format!("Salvo: {}", path.display());
+            }
+            Err(e) => self.status = format!("Erro ao salvar: {e}"),
+        }
+    }
+
+    // ------------------------------------------------------------ coordinates
+
+    fn w2s(&self, r: Rect, q: P) -> Pos2 {
+        r.center() + self.pan + egui::vec2(q.x as f32 * self.zoom, q.y as f32 * self.zoom)
+    }
+    fn s2w(&self, r: Rect, s: Pos2) -> P {
+        let v = s - r.center() - self.pan;
+        p((v.x / self.zoom) as f64, (v.y / self.zoom) as f64)
+    }
+    fn snap_pt(&self, q: P) -> P {
+        if self.snap {
+            let g = self.grid_mm / 2.0;
+            p((q.x / g).round() * g, (q.y / g).round() * g)
+        } else {
+            q
+        }
+    }
+    fn fit(&mut self, r: Rect) {
+        let mut b = BBox { min: p(-self.hoop.w / 2.0, -self.hoop.h / 2.0), max: p(self.hoop.w / 2.0, self.hoop.h / 2.0) };
+        let st = stitch::stats(&self.runs);
+        if st.bbox.is_valid() {
+            b.union(&st.bbox);
+        }
+        self.zoom = ((r.width() - 70.0) / b.w() as f32).min((r.height() - 70.0) / b.h() as f32).max(0.2);
+        let c = b.center();
+        self.pan = -egui::vec2(c.x as f32, c.y as f32) * self.zoom + egui::vec2(9.0, 9.0);
+    }
+
+    fn handles(&self, r: Rect, b: &BBox) -> [Pos2; 9] {
+        let a = self.w2s(r, b.min) - egui::vec2(6.0, 6.0);
+        let z = self.w2s(r, b.max) + egui::vec2(6.0, 6.0);
+        let mx = (a.x + z.x) / 2.0;
+        let my = (a.y + z.y) / 2.0;
+        [
+            Pos2::new(a.x, a.y),
+            Pos2::new(mx, a.y),
+            Pos2::new(z.x, a.y),
+            Pos2::new(z.x, my),
+            Pos2::new(z.x, z.y),
+            Pos2::new(mx, z.y),
+            Pos2::new(a.x, z.y),
+            Pos2::new(a.x, my),
+            Pos2::new(mx, a.y - 22.0),
+        ]
+    }
+
+    fn hit_item(&self, q: P) -> Option<usize> {
+        let tol = (5.0 / self.zoom) as f64;
+        (0..self.items.len()).rev().find(|&i| self.items[i].visible && !self.items[i].locked && self.items[i].hit(q, tol))
+    }
+
+    /// Objects that can be picked (visible and not locked).
+    fn pickable(&self) -> Vec<usize> {
+        (0..self.items.len()).filter(|&i| self.items[i].visible && !self.items[i].locked).collect()
+    }
+
+    /// The shape the rectangle / ellipse / arc tool makes in the box from
+    /// `a` to `b`, with its name.
+    fn new_shape(&self, a: P, b: P) -> (Shape, &'static str) {
+        let c = (a + b) * 0.5;
+        let (w, h) = ((b.x - a.x).abs().max(0.5), (b.y - a.y).abs().max(0.5));
+        let sew = self.defaults.clone();
+        match self.tool {
+            Tool::Rect => {
+                let prm = Param::new(Prim::RoundRect { w, h, r: self.corner_r.min(w.min(h) / 2.0) }, c);
+                (Shape::from_param(prm, sew), if self.corner_r > 0.0 { "Retângulo arredondado" } else { "Retângulo" })
+            }
+            Tool::Arc => {
+                let prm = Param::new(Prim::Arc { rx: w / 2.0, ry: h / 2.0, start: self.arc_start, end: self.arc_end, kind: self.arc_kind }, c);
+                let mut sh = Shape::from_param(prm, sew);
+                if !sh.is_closed() {
+                    sh.sew.fill = FillKind::None;
+                    if sh.sew.line == LineKind::None {
+                        sh.sew.line = LineKind::Running;
+                    }
+                }
+                (sh, self.arc_kind.label())
+            }
+            _ => (Shape::new(vec![ellipse_path(c, w / 2.0, h / 2.0)], sew), "Elipse"),
+        }
+    }
+
+    /// The pencil was let go: smooth the trail into an outline. It closes
+    /// when "Fechar" is on or when it ends near where it began.
+    fn finish_pencil(&mut self, trail: &[P]) {
+        if trail.len() < 2 {
+            return;
+        }
+        let near = trail[0].dist(trail[trail.len() - 1]) < (8.0 / self.zoom) as f64;
+        let closed = (self.pencil_close || near) && trail.len() >= 3;
+        let Some(sp) = prims::smooth_trail(trail, closed, PENCIL_SMOOTH_MM) else {
+            self.status = "Lápis: o traço ficou curto demais".into();
+            return;
+        };
+        let mut sew = self.defaults.clone();
+        if !closed {
+            sew.fill = FillKind::None;
+            if sew.line == LineKind::None {
+                sew.line = LineKind::Running;
+            }
+        }
+        let n = sp.nodes.len();
+        self.checkpoint();
+        self.items.push(Item::shape(format!("Lápis {}", self.items.len() + 1), Shape::new(vec![sp], sew)));
+        self.sel = vec![self.items.len() - 1];
+        self.changed();
+        self.status = format!("Traço {} com {n} pontos (Editar pontos ajusta)", if closed { "fechado" } else { "aberto" });
+    }
+
+    /// Pick every point (of any unlocked visible shape) for which `inside`
+    /// holds; their objects join the selection.
+    fn pick_nodes(&mut self, inside: impl Fn(P) -> bool, add: bool) {
+        let mut found = Vec::new();
+        for i in self.pickable() {
+            if let Body::Shape(sh) = &self.items[i].body {
+                for (si, sp) in sh.paths.iter().enumerate() {
+                    for (ni, n) in sp.nodes.iter().enumerate() {
+                        if inside(n.p) {
+                            found.push((i, si, ni));
+                        }
+                    }
+                }
+            }
+        }
+        if !add {
+            self.nodes_sel.clear();
+        }
+        for f in found {
+            if !self.nodes_sel.contains(&f) {
+                self.nodes_sel.push(f);
+            }
+            if !self.sel.contains(&f.0) {
+                self.sel.push(f.0);
+            }
+        }
+        self.node_sel = self.nodes_sel.last().copied();
+        let objs: std::collections::BTreeSet<usize> = self.nodes_sel.iter().map(|x| x.0).collect();
+        self.status = if self.nodes_sel.is_empty() {
+            "Nenhum ponto dentro da área".into()
+        } else {
+            format!("{} ponto(s) em {} objeto(s): arraste um deles, use as setas ou Delete", self.nodes_sel.len(), objs.len())
+        };
+    }
+
+    /// Move the points picked together (or the single picked point).
+    fn move_nodes(&mut self, dx: f64, dy: f64) {
+        let picked: Vec<(usize, usize, usize)> = if !self.nodes_sel.is_empty() { self.nodes_sel.clone() } else { self.node_sel.into_iter().collect() };
+        if picked.is_empty() {
+            return;
+        }
+        self.checkpoint();
+        let d = p(dx, dy);
+        for &(it, si, ni) in &picked {
+            if let Some(Body::Shape(sh)) = self.items.get_mut(it).map(|i| &mut i.body) {
+                if let Some(n) = sh.paths.get_mut(si).and_then(|s| s.nodes.get_mut(ni)) {
+                    n.p = n.p + d;
+                    n.cin = n.cin + d;
+                    n.cout = n.cout + d;
+                }
+            }
+        }
+        for it in picked.iter().map(|x| x.0).collect::<std::collections::BTreeSet<_>>() {
+            if let Some(i) = self.items.get_mut(it) {
+                i.touch();
+            }
+        }
+        self.changed();
+    }
+
+    /// Delete every point picked together; lines left with fewer than two
+    /// points go, and objects left with no lines go too.
+    fn delete_nodes(&mut self) {
+        let mut picked = std::mem::take(&mut self.nodes_sel);
+        if picked.is_empty() {
+            return;
+        }
+        self.checkpoint();
+        picked.sort_unstable();
+        picked.dedup();
+        let mut emptied = Vec::new();
+        for &(it, si, ni) in picked.iter().rev() {
+            if let Some(Body::Shape(sh)) = self.items.get_mut(it).map(|i| &mut i.body) {
+                if let Some(sp) = sh.paths.get_mut(si) {
+                    if ni < sp.nodes.len() {
+                        sp.nodes.remove(ni);
+                    }
+                }
+            }
+        }
+        let touched: std::collections::BTreeSet<usize> = picked.iter().map(|x| x.0).collect();
+        for &it in &touched {
+            if let Some(Body::Shape(sh)) = self.items.get_mut(it).map(|i| &mut i.body) {
+                sh.paths.retain(|sp| sp.nodes.len() >= 2);
+                for sp in sh.paths.iter_mut() {
+                    if sp.closed && sp.nodes.len() < 3 {
+                        sp.closed = false;
+                    }
+                }
+                if sh.paths.is_empty() {
+                    emptied.push(it);
+                }
+            }
+            if let Some(i) = self.items.get_mut(it) {
+                i.touch();
+            }
+        }
+        for &it in emptied.iter().rev() {
+            self.items.remove(it);
+        }
+        if !emptied.is_empty() {
+            self.sel.clear();
+        }
+        self.node_sel = None;
+        self.changed();
+        self.status = format!("{} ponto(s) apagado(s)", picked.len());
+    }
+
+    fn hit_node(&self, r: Rect, s: Pos2) -> Option<(usize, usize, usize, u8)> {
+        if let Some((it, sp, nd)) = self.node_sel {
+            if let Some(Body::Shape(sh)) = self.items.get(it).map(|i| &i.body) {
+                if let Some(n) = sh.paths.get(sp).and_then(|x| x.nodes.get(nd)) {
+                    if n.has_in() && self.w2s(r, n.cin).distance(s) < 7.0 {
+                        return Some((it, sp, nd, 1));
+                    }
+                    if n.has_out() && self.w2s(r, n.cout).distance(s) < 7.0 {
+                        return Some((it, sp, nd, 2));
+                    }
+                }
+            }
+        }
+        for &it in self.sel.iter().rev() {
+            if let Some(Body::Shape(sh)) = self.items.get(it).map(|i| &i.body) {
+                for (si, sp) in sh.paths.iter().enumerate() {
+                    for (ni, n) in sp.nodes.iter().enumerate() {
+                        if self.w2s(r, n.p).distance(s) < 7.0 {
+                            return Some((it, si, ni, 0));
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    // ------------------------------------------------------------ node edits
+
+    fn insert_node_at(&mut self, q: P) -> bool {
+        let tol = (6.0 / self.zoom) as f64;
+        for it in self.sel.clone() {
+            let Some(Body::Shape(sh)) = self.items.get(it).map(|i| &i.body) else { continue };
+            let mut best: Option<(usize, usize, f64, f64)> = None;
+            for (si, sp) in sh.paths.iter().enumerate() {
+                for k in 0..sp.seg_count() {
+                    let (a, b, c, d) = sp.seg(k);
+                    for step in 1..50 {
+                        let t = step as f64 / 50.0;
+                        let dist = cubic(a, b, c, d, t).dist(q);
+                        if dist < tol && best.map_or(true, |x| dist < x.3) {
+                            best = Some((si, k, t, dist));
+                        }
+                    }
+                }
+            }
+            if let Some((si, k, t, _)) = best {
+                self.checkpoint();
+                if let Body::Shape(sh) = &mut self.items[it].body {
+                    let sp = &mut sh.paths[si];
+                    let line = sp.seg_is_line(k);
+                    let (a, b, c, d) = sp.seg(k);
+                    let n = sp.nodes.len();
+                    if line {
+                        sp.nodes.insert(k + 1, Node::corner(a.lerp(d, t)));
+                    } else {
+                        let (ab, abc, m, bcd, cd) = split_cubic(a, b, c, d, t);
+                        sp.nodes[k].cout = ab;
+                        sp.nodes[(k + 1) % n].cin = cd;
+                        sp.nodes.insert(k + 1, Node { p: m, cin: abc, cout: bcd });
+                    }
+                    self.node_sel = Some((it, si, k + 1));
+                }
+                self.items[it].touch();
+                self.changed();
+                return true;
+            }
+        }
+        false
+    }
+
+    fn delete_node(&mut self) {
+        let Some((it, si, ni)) = self.node_sel else { return };
+        self.checkpoint();
+        let mut remove_item = false;
+        if let Some(Body::Shape(sh)) = self.items.get_mut(it).map(|i| &mut i.body) {
+            if let Some(sp) = sh.paths.get_mut(si) {
+                if ni < sp.nodes.len() {
+                    sp.nodes.remove(ni);
+                }
+                if sp.nodes.len() < 2 {
+                    sh.paths.remove(si);
+                }
+            }
+            remove_item = sh.paths.is_empty();
+        }
+        if remove_item {
+            self.items.remove(it);
+            self.sel.clear();
+        } else if let Some(i) = self.items.get_mut(it) {
+            i.touch();
+        }
+        self.node_sel = None;
+        self.changed();
+    }
+
+    fn edit_node(&mut self, f: impl Fn(&mut SubPath, usize)) {
+        let Some((it, si, ni)) = self.node_sel else {
+            self.status = "Escolha um ponto com a ferramenta Editar pontos".into();
+            return;
+        };
+        self.checkpoint();
+        if let Some(Body::Shape(sh)) = self.items.get_mut(it).map(|i| &mut i.body) {
+            if let Some(sp) = sh.paths.get_mut(si) {
+                if ni < sp.nodes.len() {
+                    f(sp, ni);
+                }
+            }
+        }
+        if let Some(i) = self.items.get_mut(it) {
+            i.touch();
+        }
+        self.changed();
+    }
+
+    fn finish_pen(&mut self, close: bool) {
+        let mut nodes = std::mem::take(&mut self.pen);
+        if nodes.len() >= 2 && nodes[nodes.len() - 1].p.dist(nodes[nodes.len() - 2].p) < 1e-6 {
+            nodes.pop();
+        }
+        if nodes.len() < 2 {
+            return;
+        }
+        let closed = close && nodes.len() >= 3;
+        let mut sew = self.defaults.clone();
+        if !closed {
+            sew.fill = FillKind::None;
+            if sew.line == LineKind::None {
+                sew.line = LineKind::Running;
+            }
+        }
+        let n = self.items.len() + 1;
+        self.checkpoint();
+        self.items.push(Item::shape(format!("Forma {n}"), Shape::new(vec![SubPath { nodes, closed }], sew)));
+        self.sel = vec![self.items.len() - 1];
+        self.changed();
+    }
+
+    fn convert_to_stitches(&mut self) {
+        let shapes = self.selected_shapes();
+        if shapes.is_empty() {
+            self.status = "Selecione uma forma para converter".into();
+            return;
+        }
+        self.checkpoint();
+        for i in shapes {
+            let parts = stitch::item_parts(&self.items[i]);
+            let runs = parts.into_iter().map(|(color, segs)| Run { color, segs }).collect();
+            let name = format!("{} (pontos)", self.items[i].name);
+            let vis = self.items[i].visible;
+            self.items[i] = Item::stitches(name, runs);
+            self.items[i].visible = vis;
+        }
+        self.changed();
+    }
+
+    fn optimize_order(&mut self) {
+        self.checkpoint();
+        let mut order: Vec<u8> = Vec::new();
+        for it in &self.items {
+            for c in it.colors() {
+                if !order.contains(&c) {
+                    order.push(c);
+                }
+            }
+        }
+        let key = |it: &Item| it.colors().first().and_then(|c| order.iter().position(|o| o == c)).unwrap_or(usize::MAX);
+        let mut idx: Vec<usize> = (0..self.items.len()).collect();
+        idx.sort_by_key(|i| key(&self.items[*i]));
+        let mut slots: Vec<Option<Item>> = std::mem::take(&mut self.items).into_iter().map(Some).collect();
+        self.items = idx.iter().map(|i| slots[*i].take().unwrap()).collect();
+        self.sel.clear();
+        self.changed();
+        self.status = "Ordem de costura agrupada por cor".into();
+    }
+
+    /// Split every selected compound shape into its separate pieces.
+    fn break_apart(&mut self) {
+        let shapes = self.selected_shapes();
+        let mut plan: Vec<(usize, Vec<Shape>)> = Vec::new();
+        for i in shapes {
+            if let Body::Shape(sh) = &self.items[i].body {
+                let parts = sh.split();
+                if parts.len() > 1 {
+                    plan.push((i, parts));
+                }
+            }
+        }
+        if plan.is_empty() {
+            self.status = "Nada para separar: a forma já é um único objeto".into();
+            return;
+        }
+        self.checkpoint();
+        let mut new_sel = Vec::new();
+        let mut total = 0;
+        plan.sort_by_key(|p| std::cmp::Reverse(p.0));
+        for (i, parts) in plan {
+            let base = self.items[i].name.clone();
+            let vis = self.items[i].visible;
+            let n = parts.len();
+            total += n;
+            let new_items: Vec<Item> = parts
+                .into_iter()
+                .enumerate()
+                .map(|(k, sh)| {
+                    let mut it = Item::shape(format!("{base} {}", k + 1), sh);
+                    it.visible = vis;
+                    it
+                })
+                .collect();
+            self.items.splice(i..i + 1, new_items);
+            for x in new_sel.iter_mut() {
+                *x += n - 1;
+            }
+            new_sel.extend(i..i + n);
+        }
+        self.sel = new_sel;
+        self.node_sel = None;
+        self.changed();
+        self.status = format!("Separado em {total} objetos");
+    }
+
+    /// The knife: cut the selected shapes (or, with nothing selected, every
+    /// visible shape) that the line from `a` to `b` crosses. The pieces take
+    /// the cut object's place in the sewing order and come out selected.
+    fn knife_cut(&mut self, a: P, b: P) {
+        if a.dist(b) < 0.5 {
+            self.status = "Faca: arraste uma linha atravessando o objeto de um lado ao outro".into();
+            return;
+        }
+        let candidates: Vec<usize> = if self.selected_shapes().is_empty() { (0..self.items.len()).filter(|&i| self.items[i].visible).collect() } else { self.selected_shapes() };
+        let mut plan: Vec<(usize, Vec<Shape>)> = Vec::new();
+        for i in candidates {
+            if let Body::Shape(sh) = &self.items[i].body {
+                if let Some(parts) = crate::boolean::knife(sh, &[a, b]) {
+                    plan.push((i, parts));
+                }
+            }
+        }
+        if plan.is_empty() {
+            self.status = "Faca: a linha precisa atravessar o objeto de um lado ao outro (comece e termine fora dele)".into();
+            return;
+        }
+        self.checkpoint();
+        let cut = plan.len();
+        let mut total = 0;
+        let mut new_sel = Vec::new();
+        plan.sort_by_key(|p| std::cmp::Reverse(p.0));
+        for (i, parts) in plan {
+            let base = self.items[i].name.clone();
+            let group = self.items[i].group;
+            let n = parts.len();
+            total += n;
+            let new_items: Vec<Item> = parts
+                .into_iter()
+                .enumerate()
+                .map(|(k, sh)| {
+                    let mut it = Item::shape(format!("{base} {}", (b'a' + (k as u8 % 26)) as char), sh);
+                    it.group = group;
+                    it
+                })
+                .collect();
+            self.items.splice(i..i + 1, new_items);
+            for x in new_sel.iter_mut() {
+                *x += n - 1;
+            }
+            new_sel.extend(i..i + n);
+        }
+        self.sel = new_sel;
+        self.node_sel = None;
+        self.guide_sel = None;
+        self.changed();
+        self.status = if cut == 1 { format!("Cortado em {total} pedaços (Ctrl+Z desfaz)") } else { format!("{cut} objetos cortados em {total} pedaços (Ctrl+Z desfaz)") };
+    }
+
+    /// Join the selected shapes into one object (sewn with the first one's settings).
+    fn combine(&mut self) {
+        let mut shapes = self.selected_shapes();
+        if shapes.len() < 2 {
+            self.status = "Selecione dois ou mais objetos para juntar".into();
+            return;
+        }
+        shapes.sort_unstable();
+        self.checkpoint();
+        let first = shapes[0];
+        let mut paths = Vec::new();
+        let mut guides = Vec::new();
+        for &i in &shapes {
+            if let Body::Shape(sh) = &self.items[i].body {
+                paths.extend(sh.paths.iter().cloned());
+                guides.extend(sh.guides.iter().copied());
+            }
+        }
+        if let Body::Shape(sh) = &mut self.items[first].body {
+            sh.paths = paths;
+            sh.guides = guides;
+        }
+        self.items[first].touch();
+        for &i in shapes[1..].iter().rev() {
+            self.items.remove(i);
+        }
+        self.sel = vec![first];
+        self.node_sel = None;
+        self.changed();
+        self.status = format!("{} objetos combinados (cada parte continua igual; use Unir para fundir)", shapes.len());
+    }
+
+    // ------------------------------------------------------------ Organizar
+
+    /// Run a shape operation on the selection with one undo step; on an
+    /// error nothing is kept.
+    fn shape_op(&mut self, f: impl FnOnce(&mut Vec<Item>, &[usize]) -> Result<(Vec<usize>, String), String>) {
+        let sel = self.sel.clone();
+        if sel.is_empty() {
+            self.status = "Selecione os objetos primeiro".into();
+            return;
+        }
+        let before = self.items.clone();
+        match f(&mut self.items, &sel) {
+            Ok((new_sel, msg)) => {
+                let after = std::mem::replace(&mut self.items, before);
+                self.checkpoint();
+                self.items = after;
+                self.sel = new_sel;
+                self.node_sel = None;
+                self.nodes_sel.clear();
+                self.changed();
+                self.status = msg;
+            }
+            Err(e) => {
+                self.items = before;
+                self.status = format!("Não deu: {e}");
+            }
+        }
+    }
+
+    fn weld_sel(&mut self) {
+        self.shape_op(|items, sel| ops::weld(items, sel).map(|i| (vec![i], "Formas unidas numa só (Ctrl+Z desfaz)".to_string())));
+    }
+
+    fn intersect_sel(&mut self) {
+        self.shape_op(|items, sel| ops::intersect(items, sel).map(|i| (vec![i], "Ficou só a parte em comum (Ctrl+Z desfaz)".to_string())));
+    }
+
+    fn remove_overlap_sel(&mut self) {
+        self.shape_op(|items, sel| {
+            let (cut, gone) = crate::boolean::cut_items(items, sel, Some(sel), crate::boolean::DEFAULT_OVERLAP);
+            if cut.is_empty() && gone.is_empty() {
+                return Err("nenhum dos objetos escolhidos fica por baixo de outro".into());
+            }
+            let mut keep: Vec<usize> = sel.iter().copied().filter(|i| *i < items.len()).collect();
+            keep.retain(|i| !gone.contains(i));
+            let mut gone = gone;
+            gone.sort_unstable();
+            for &g in gone.iter().rev() {
+                items.remove(g);
+                for k in keep.iter_mut() {
+                    if *k > g {
+                        *k -= 1;
+                    }
+                }
+            }
+            Ok((keep, format!("Sobreposição removida de {} objeto(s)", cut.len() + gone.len())))
+        });
+    }
+
+    fn region_to_line_sel(&mut self) {
+        self.shape_op(|items, sel| {
+            let n = ops::region_to_line(items, sel);
+            if n == 0 {
+                return Err("escolha formas fechadas com preenchimento".into());
+            }
+            Ok((sel.to_vec(), format!("{n} região(ões) virou(aram) contorno")))
+        });
+    }
+
+    fn set_lock(&mut self, idx: Vec<usize>, on: bool) {
+        if idx.is_empty() {
+            return;
+        }
+        self.checkpoint();
+        let n = ops::set_locked(&mut self.items, &idx, on);
+        if on {
+            self.sel.retain(|i| !idx.contains(i));
+        }
+        self.changed();
+        self.status = if on { format!("{n} objeto(s) travado(s): não se movem nem são selecionados até destravar") } else { format!("{n} objeto(s) destravado(s)") };
+    }
+
+    fn split_at_point(&mut self) {
+        let Some((it, si, ni)) = self.node_sel else {
+            self.status = "Escolha um ponto com a ferramenta Editar pontos e depois Dividir".into();
+            return;
+        };
+        let before = self.items.clone();
+        match ops::split_at_node(&mut self.items, it, si, ni) {
+            Ok(new) => {
+                let after = std::mem::replace(&mut self.items, before);
+                self.checkpoint();
+                self.items = after;
+                self.node_sel = None;
+                self.sel = match new {
+                    Some(n) => vec![it, n],
+                    None => vec![it],
+                };
+                self.changed();
+                self.status = if new.is_some() { "Linha dividida em duas".into() } else { "Contorno aberto no ponto escolhido".into() };
+            }
+            Err(e) => {
+                self.items = before;
+                self.status = format!("Não deu: {e}");
+            }
+        }
+    }
+
+    /// The transforms the Organizar dialog would apply now (one per copy).
+    fn arrange_transforms(&self) -> Vec<Affine> {
+        let b = self.sel_bbox();
+        if !b.is_valid() {
+            return Vec::new();
+        }
+        let d = &self.arr;
+        match d.kind {
+            ArrKind::Mirror => vec![crate::arrange::mirror(&b, d.side, d.gap)],
+            // the dialog counts copies; the fila counts the original too
+            ArrKind::Line => crate::arrange::line(&b, d.count + 1, d.gap, d.angle),
+            ArrKind::Grid => crate::arrange::grid(&b, d.rows, d.cols, d.gap, d.gap_y),
+            ArrKind::Circle => crate::arrange::around(&b, d.count, d.rx, d.ry, d.turn),
+            ArrKind::Floral => crate::arrange::floral(&b, d.petals, d.distance),
+            ArrKind::Offset => Vec::new(),
+        }
+    }
+
+    fn open_arrange(&mut self, kind: ArrKind) {
+        if self.sel.is_empty() {
+            self.status = "Selecione o objeto a copiar primeiro".into();
+            return;
+        }
+        self.arr.kind = kind;
+        self.arr.open = true;
+    }
+
+    fn apply_arrange(&mut self) {
+        let d = self.arr.clone();
+        match d.kind {
+            ArrKind::Offset => {
+                let dist = if d.outward { d.offset } else { -d.offset };
+                self.shape_op(|items, sel| ops::offset_lines(items, sel, dist, d.lines).map(|v| { let n = v.len(); (v, format!("{n} linha(s) paralela(s) criada(s)")) }));
+            }
+            ArrKind::Floral => {
+                self.shape_op(|items, sel| ops::floral(items, sel, d.petals, d.distance, d.weld).map(|v| (v, format!("Padrão floral com {} pétalas", d.petals))));
+            }
+            _ => {
+                let ts = self.arrange_transforms();
+                let title = d.kind.title();
+                self.shape_op(|items, sel| {
+                    if ts.is_empty() {
+                        return Err("nenhuma cópia com esses valores".into());
+                    }
+                    let mut v = ops::add_copies(items, sel, &ts);
+                    let n = ts.len();
+                    v.extend(sel.iter().copied());
+                    v.sort_unstable();
+                    Ok((v, format!("{title}: {n} cópia(s) criada(s)")))
+                });
+            }
+        }
+        self.arr.open = false;
+    }
+
+    /// The Organizar dialog, with a dashed preview drawn on the canvas.
+    fn arrange_window(&mut self, ctx: &egui::Context) {
+        if !self.arr.open {
+            return;
+        }
+        let mut open = true;
+        let mut apply = false;
+        let kind = self.arr.kind;
+        egui::Window::new(kind.title()).open(&mut open).resizable(false).collapsible(false).default_pos(egui::pos2(380.0, 140.0)).show(ctx, |ui| {
+            let d = &mut self.arr;
+            egui::Grid::new("arr").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+                match kind {
+                    ArrKind::Mirror => {
+                        ui.label("Lado");
+                        egui::ComboBox::from_id_salt("arr_side").selected_text(d.side.label()).show_ui(ui, |ui| {
+                            for s in crate::arrange::Side::ALL {
+                                ui.selectable_value(&mut d.side, s, s.label());
+                            }
+                        });
+                        ui.end_row();
+                        ui.label("Espaço (mm)").on_hover_text("Distância entre o original e a cópia espelhada");
+                        ui.add(egui::DragValue::new(&mut d.gap).speed(0.1).range(-200.0..=200.0));
+                        ui.end_row();
+                    }
+                    ArrKind::Line => {
+                        ui.label("Cópias").on_hover_text("Quantas cópias além do original");
+                        ui.add(egui::DragValue::new(&mut d.count).range(1..=100));
+                        ui.end_row();
+                        ui.label("Espaço (mm)").on_hover_text("Distância entre uma cópia e a próxima");
+                        ui.add(egui::DragValue::new(&mut d.gap).speed(0.1).range(-200.0..=200.0));
+                        ui.end_row();
+                        ui.label("Ângulo (°)").on_hover_text("Direção da fila: 0 = para a direita, 90 = para baixo. Com Shift ao arrastar, pula de 15 em 15°");
+                        let r = ui.add(egui::DragValue::new(&mut d.angle).speed(1.0).range(-360.0..=360.0));
+                        if r.dragged() && ui.input(|i| i.modifiers.shift) {
+                            d.angle = (d.angle / ANGLE_SNAP).round() * ANGLE_SNAP;
+                        }
+                        ui.end_row();
+                    }
+                    ArrKind::Grid => {
+                        ui.label("Linhas");
+                        ui.add(egui::DragValue::new(&mut d.rows).range(1..=50));
+                        ui.end_row();
+                        ui.label("Colunas");
+                        ui.add(egui::DragValue::new(&mut d.cols).range(1..=50));
+                        ui.end_row();
+                        ui.label("Espaço lado a lado (mm)");
+                        ui.add(egui::DragValue::new(&mut d.gap).speed(0.1).range(-200.0..=200.0));
+                        ui.end_row();
+                        ui.label("Espaço entre linhas (mm)");
+                        ui.add(egui::DragValue::new(&mut d.gap_y).speed(0.1).range(-200.0..=200.0));
+                        ui.end_row();
+                    }
+                    ArrKind::Circle => {
+                        ui.label("Quantidade").on_hover_text("Total de peças em volta, contando o original");
+                        ui.add(egui::DragValue::new(&mut d.count).range(2..=100));
+                        ui.end_row();
+                        ui.label("Raio na largura (mm)");
+                        ui.add(egui::DragValue::new(&mut d.rx).speed(0.2).range(1.0..=400.0));
+                        ui.end_row();
+                        ui.label("Raio na altura (mm)").on_hover_text("Igual ao da largura = círculo; diferente = elipse");
+                        ui.add(egui::DragValue::new(&mut d.ry).speed(0.2).range(1.0..=400.0));
+                        ui.end_row();
+                        ui.label("");
+                        ui.checkbox(&mut d.turn, "Girar as cópias").on_hover_text("Cada cópia acompanha a curva; desligado, todas ficam de pé como o original");
+                        ui.end_row();
+                    }
+                    ArrKind::Floral => {
+                        ui.label("Pétalas").on_hover_text("Total de pétalas, contando a escolhida");
+                        ui.add(egui::DragValue::new(&mut d.petals).range(2..=48));
+                        ui.end_row();
+                        ui.label("Distância do centro (mm)").on_hover_text("0 = as pétalas se encostam no centro; maior = um miolo vazio");
+                        ui.add(egui::DragValue::new(&mut d.distance).speed(0.1).range(-100.0..=200.0));
+                        ui.end_row();
+                        ui.label("");
+                        ui.checkbox(&mut d.weld, "Unir tudo numa forma").on_hover_text("As pétalas viram uma única forma, sem costura sobreposta");
+                        ui.end_row();
+                    }
+                    ArrKind::Offset => {
+                        ui.label("Linhas");
+                        ui.add(egui::DragValue::new(&mut d.lines).range(1..=20));
+                        ui.end_row();
+                        ui.label("Distância (mm)").on_hover_text("Espaço entre o contorno e a primeira linha, e entre uma linha e outra");
+                        ui.add(egui::DragValue::new(&mut d.offset).speed(0.1).range(0.2..=100.0));
+                        ui.end_row();
+                        ui.label("Lado");
+                        ui.horizontal(|ui| {
+                            ui.radio_value(&mut d.outward, true, "Para fora");
+                            ui.radio_value(&mut d.outward, false, "Para dentro");
+                        });
+                        ui.end_row();
+                    }
+                }
+            });
+            ui.add_space(6.0);
+            ui.label(RichText::new("A prévia tracejada mostra onde vai ficar.").small().weak());
+            ui.horizontal(|ui| {
+                if ui.button("Criar").clicked() {
+                    apply = true;
+                }
+                if ui.button("Cancelar").clicked() {
+                    d.open = false;
+                }
+            });
+        });
+        if !open {
+            self.arr.open = false;
+        }
+        if apply {
+            self.apply_arrange();
+        }
+    }
+
+    /// Outlines of where the Organizar dialog would put things.
+    fn arrange_preview(&self) -> Vec<Vec<P>> {
+        if !self.arr.open {
+            return Vec::new();
+        }
+        let outlines: Vec<Vec<P>> = self.sel.iter().filter_map(|&i| self.items.get(i)).flat_map(item_outlines).collect();
+        if self.arr.kind == ArrKind::Offset {
+            let d = if self.arr.outward { self.arr.offset } else { -self.arr.offset };
+            let mut out = Vec::new();
+            for &i in &self.sel {
+                if let Some(Body::Shape(s)) = self.items.get(i).map(|x| &x.body) {
+                    if s.is_closed() {
+                        for paths in crate::boolean::offset_lines(s, d, self.arr.lines) {
+                            out.extend(paths.iter().map(|sp| { let mut v = sp.flatten(); if sp.closed { if let Some(f) = v.first().copied() { v.push(f); } } v }));
+                        }
+                    }
+                }
+            }
+            return out;
+        }
+        let mut out = Vec::new();
+        for t in self.arrange_transforms() {
+            for o in &outlines {
+                out.push(o.iter().map(|q| t.apply(*q)).collect());
+            }
+        }
+        out
+    }
+
+    fn move_in_order(&mut self, up: bool) {
+        if self.sel.len() != 1 {
+            return;
+        }
+        let i = self.sel[0];
+        let j = if up { i.wrapping_sub(1) } else { i + 1 };
+        if j < self.items.len() {
+            self.checkpoint();
+            self.items.swap(i, j);
+            self.sel = vec![j];
+            self.changed();
+        }
+    }
+}
+
+pub fn sample_design() -> Vec<Item> {
+    let heart = SubPath {
+        nodes: vec![
+            Node { p: p(0.0, -8.0), cin: p(-3.0, -14.0), cout: p(3.0, -14.0) },
+            Node { p: p(14.0, -20.0), cin: p(8.0, -20.0), cout: p(21.0, -20.0) },
+            Node { p: p(26.0, -6.0), cin: p(26.0, -15.0), cout: p(26.0, 4.0) },
+            Node { p: p(0.0, 26.0), cin: p(14.0, 14.0), cout: p(-14.0, 14.0) },
+            Node { p: p(-26.0, -6.0), cin: p(-26.0, 4.0), cout: p(-26.0, -15.0) },
+            Node { p: p(-14.0, -20.0), cin: p(-21.0, -20.0), cout: p(-8.0, -20.0) },
+        ],
+        closed: true,
+    };
+    let heart_sew = Sewing { fill: FillKind::Tatami, fill_color: 5, line: LineKind::None, fill_angle: 45.0, ..Sewing::default() };
+    let ring_sew = Sewing { fill: FillKind::None, line: LineKind::Satin, line_color: 2, satin_width: 3.5, ..Sewing::default() };
+    let mut star = Vec::new();
+    for k in 0..10 {
+        let r = if k % 2 == 0 { 9.0 } else { 4.0 };
+        let a = std::f64::consts::PI * (k as f64) / 5.0 - std::f64::consts::FRAC_PI_2;
+        star.push(Node::corner(p(r * a.cos(), r * a.sin() - 60.0)));
+    }
+    let star_sew = Sewing { fill: FillKind::Satin, fill_color: 11, line: LineKind::Running, line_color: 6, fill_angle: 0.0, dir_mode: DirMode::Auto, ..Sewing::default() };
+    vec![
+        Item::shape("Coração", Shape::new(vec![heart], heart_sew)),
+        Item::shape("Anel", Shape::new(vec![ellipse_path(p(0.0, 2.0), 42.0, 42.0)], ring_sew)),
+        Item::shape("Estrela", Shape::new(vec![SubPath { nodes: star, closed: true }], star_sew)),
+    ]
+}
+
+// ------------------------------------------------------------------ UI helpers
+
+/// Add the computer's own symbol fonts as fallbacks so the toolbar icons show.
+fn install_symbol_fonts(ctx: &egui::Context) {
+    let candidates = [
+        "/usr/share/fonts/google-noto/NotoSansSymbols2-Regular.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSansSymbols2-Regular.ttf",
+        "/usr/share/fonts/noto/NotoSansSymbols2-Regular.ttf",
+        "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/TTF/DejaVuSans.ttf",
+        "/usr/share/fonts/google-noto-vf/NotoSansSymbols[wght].ttf",
+    ];
+    let mut defs = egui::FontDefinitions::default();
+    let mut added = false;
+    for (i, path) in candidates.iter().enumerate() {
+        if let Ok(data) = std::fs::read(path) {
+            let name = format!("sys-symbols-{i}");
+            defs.font_data.insert(name.clone(), Arc::new(egui::FontData::from_owned(data)));
+            for fam in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+                defs.families.entry(fam).or_default().push(name.clone());
+            }
+            added = true;
+        }
+    }
+    if added {
+        ctx.set_fonts(defs);
+    }
+}
+
+fn group(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui)) {
+    egui::Frame::group(ui.style()).inner_margin(egui::Margin::symmetric(6, 3)).show(ui, |ui| {
+        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+        ui.vertical(|ui| {
+            ui.horizontal_top(|ui| add(ui));
+            let c = ui.visuals().weak_text_color();
+            ui.label(RichText::new(title).small().color(c));
+        });
+    });
+}
+
+fn big(ui: &mut egui::Ui, icon: &str, label: &str, on: bool) -> egui::Response {
+    let mut txt = RichText::new(format!("{icon}\n{label}")).size(12.0);
+    if on {
+        txt = txt.color(Color32::BLACK);
+    }
+    let mut b = egui::Button::new(txt).min_size(egui::vec2(58.0, 50.0));
+    if on {
+        b = b.fill(Color32::from_rgb(255, 200, 110));
+    }
+    ui.add(b)
+}
+
+fn small(ui: &mut egui::Ui, label: &str) -> egui::Response {
+    ui.add(egui::Button::new(RichText::new(label).size(12.5)).frame(false))
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        self.agent_step();
+        if std::mem::take(&mut self.shot_circle) && !self.items.is_empty() {
+            self.sel = vec![self.items.len() - 1];
+            self.arr.kind = ArrKind::Circle;
+            self.arr.count = 8;
+            self.arr.rx = 22.0;
+            self.arr.ry = 22.0;
+            self.arr.open = true;
+        }
+        if std::mem::take(&mut self.shot_select) && !self.items.is_empty() {
+            self.sel = vec![0];
+        }
+        self.rebuild();
+        // locked objects are never selected; picked points must still exist
+        {
+            let items = &self.items;
+            self.sel = unlocked(items, &self.sel);
+            self.nodes_sel.retain(|&(it, si, ni)| matches!(items.get(it).map(|x| &x.body), Some(Body::Shape(s)) if s.paths.get(si).is_some_and(|sp| ni < sp.nodes.len())));
+        }
+        if self.tool != Tool::Nodes {
+            self.nodes_sel.clear();
+        }
+
+        let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect());
+        for p in dropped {
+            self.open_path(p);
+        }
+
+        self.shortcuts(&ctx);
+        self.ribbon(ui);
+        self.status_bar(ui);
+        self.simulator(ui);
+        self.sewing_order(ui);
+        self.side_pane(ui);
+        let bg = self.theme().page_bg;
+        egui::CentralPanel::default().frame(egui::Frame::NONE.fill(bg)).show(ui, |ui| self.canvas(ui));
+
+        self.dialogs(&ctx);
+        self.arrange_window(&ctx);
+        self.settings_window(&ctx);
+        self.ai_window(&ctx);
+        self.ai_poll();
+        self.rebuild();
+
+        if self.sim_playing {
+            let dt = ctx.input(|i| i.stable_dt).min(0.1) as f64;
+            let n = self.stream.len() as f64;
+            if self.sim_pos >= n {
+                self.sim_pos = 0.0;
+            }
+            self.sim_pos += self.sim_speed as f64 * dt;
+            if self.sim_pos >= n {
+                self.sim_pos = f64::MAX;
+                self.sim_playing = false;
+            }
+            ctx.request_repaint();
+        }
+
+        self.screenshot_step(&ctx);
+    }
+}
+
+impl App {
+    // ------------------------------------------------------------ AI prompt panel
+
+    fn open_assistant(&mut self) {
+        self.ai.open = true;
+        self.ai.check_programs();
+    }
+
+    fn ai_send(&mut self) {
+        use crate::assistant as asst;
+        if self.ai.job.is_some() {
+            return;
+        }
+        let kind = self.ai.kind;
+        if !kind.runs_here() {
+            self.ai.say(format!("· {}", kind.help()));
+            return;
+        }
+        let prompt = self.ai.prompt.trim().to_string();
+        if prompt.is_empty() {
+            self.status = "Escreva o pedido para o agente".into();
+            return;
+        }
+        if self.ai.template().trim().is_empty() {
+            self.ai.say("✗ Este agente não tem linha de comando. Escreva uma em Arquivo → Configurações.");
+            return;
+        }
+        if self.agent.is_none() {
+            // the live link lets the agent draw in this window (this run only)
+            self.start_agent();
+            if self.agent.is_some() {
+                self.ai.say("· conexão ao vivo com a janela ligada");
+            }
+        }
+        let me = asst::self_path();
+        let cfg = match asst::write_mcp_config(&me) {
+            Ok(f) => f.to_string_lossy().into_owned(),
+            Err(e) => {
+                self.ai.say(format!("✗ não foi possível gravar a configuração do MCP: {e}"));
+                return;
+            }
+        };
+        // a follow-up continues the same conversation, so the agent remembers
+        // what it did and what was said
+        let session = self.ai.current_session();
+        let words = match &session {
+            Some(id) => asst::fill(&self.ai.continues[AiPanel::idx(kind)], &prompt, &me, &cfg, id),
+            None => {
+                let text = if self.ai.context { asst::with_context(&prompt) } else { prompt.clone() };
+                asst::fill(self.ai.template(), &text, &me, &cfg, "")
+            }
+        };
+        if session.is_none() {
+            *self.ai.session.lock().unwrap() = None;
+            self.ai.session_kind = Some(kind);
+        }
+        let home = std::env::var_os("HOME").map(PathBuf::from).filter(|d| d.is_dir()).unwrap_or_else(|| PathBuf::from("/"));
+        self.ai.say(String::new());
+        self.ai.say(format!("› {prompt}"));
+        self.ai.say(if session.is_some() { format!("· continuando a conversa com {}…", kind.label()) } else { format!("· iniciando {} (conversa nova)…", kind.label()) });
+        self.ai.prompt.clear();
+        let ctx = self.ctx.clone();
+        match asst::Job::start(&words, &home, self.ai.lines.clone(), self.ai.session.clone(), move || ctx.request_repaint()) {
+            Ok(j) => {
+                self.ai.job = Some(j);
+                self.status = format!("{} está trabalhando no desenho…", kind.label());
+            }
+            Err(e) => self.ai.say(format!("✗ {e}")),
+        }
+    }
+
+    fn ai_stop(&mut self) {
+        if let Some(mut j) = self.ai.job.take() {
+            j.stop();
+            self.ai.say("■ parado");
+            self.status = "Agente parado".into();
+        }
+    }
+
+    /// Notice when the agent's program has finished.
+    fn ai_poll(&mut self) {
+        let Some(job) = &mut self.ai.job else { return };
+        match job.finished() {
+            Some(code) => {
+                let secs = job.started.elapsed().as_secs();
+                self.ai.job = None;
+                // let the reader threads hand over the last lines
+                std::thread::sleep(std::time::Duration::from_millis(30));
+                let how = match code {
+                    Some(0) => "terminou".to_string(),
+                    Some(c) => format!("terminou com o código {c}"),
+                    None => "foi encerrado".to_string(),
+                };
+                self.ai.say(format!("· o agente {how} ({secs} s)"));
+                self.status = format!("Agente de IA {how}");
+            }
+            None => self.ctx.request_repaint_after(std::time::Duration::from_millis(500)),
+        }
+    }
+
+    fn ai_window(&mut self, ctx: &egui::Context) {
+        use crate::assistant::KINDS;
+        if !self.ai.open {
+            return;
+        }
+        let mut open = true;
+        let mut send = false;
+        let mut stop = false;
+        let mut to_settings = false;
+        egui::Window::new("Assistente de IA").open(&mut open).default_size([560.0, 460.0]).resizable(true).collapsible(true).show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.label("Agente:");
+                let found = self.ai.found;
+                let mut kind = self.ai.kind;
+                egui::ComboBox::from_id_salt("ai_kind").selected_text(kind.label()).width(200.0).show_ui(ui, |ui| {
+                    for (i, k) in KINDS.into_iter().enumerate() {
+                        let mark = if !k.runs_here() { "  (só pelo MCP)" } else if found[i] { "  ✔" } else { "  (não encontrado)" };
+                        ui.selectable_value(&mut kind, k, format!("{}{mark}", k.label()));
+                    }
+                });
+                if kind != self.ai.kind {
+                    self.ai.kind = kind;
+                    self.ai.save();
+                }
+                if ui.button("⚙ Comandos…").on_hover_text("Arquivo → Configurações").clicked() {
+                    to_settings = true;
+                }
+            });
+            let k = self.ai.kind;
+            let i = AiPanel::idx(k);
+            if !k.runs_here() {
+                ui.label(RichText::new(k.help()).italics());
+            } else if !self.ai.found[i] {
+                ui.colored_label(Color32::from_rgb(220, 140, 40), format!("Programa não encontrado. {} Instale-o ou ajuste a linha de comando em Configurações.", k.help()));
+            } else {
+                ui.label(RichText::new(k.help()).small().weak());
+            }
+            ui.add_space(2.0);
+            if self.ai.current_session().is_some() {
+                ui.label(RichText::new("💬 Conversa em andamento: o próximo pedido continua de onde parou (para corrigir ou refinar).").small().color(Color32::from_rgb(60, 160, 220)));
+            } else {
+                ui.label(RichText::new("Depois do primeiro pedido, os seguintes continuam a mesma conversa.").small().weak());
+            }
+            ui.add_space(2.0);
+            let running = self.ai.job.is_some();
+            let edit = egui::TextEdit::multiline(&mut self.ai.prompt)
+                .hint_text("Ex.: crie uma flor colorida de 8 cm com pétalas em cetim e exporte em ~/Bordados/flor.pes")
+                .desired_rows(3)
+                .desired_width(f32::INFINITY);
+            let r = ui.add_enabled(!running, edit);
+            if r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter) && i.modifiers.command) {
+                send = true;
+            }
+            ui.horizontal(|ui| {
+                if running {
+                    if ui.button("■ Parar").clicked() {
+                        stop = true;
+                    }
+                    ui.spinner();
+                    let secs = self.ai.job.as_ref().map(|j| j.started.elapsed().as_secs()).unwrap_or(0);
+                    ui.label(format!("trabalhando… {secs} s"));
+                } else {
+                    let can = k.runs_here() && !self.ai.prompt.trim().is_empty();
+                    if ui.add_enabled(can, egui::Button::new("▶ Enviar")).on_hover_text("Ctrl+Enter").clicked() {
+                        send = true;
+                    }
+                    if ui.button("Limpar").clicked() {
+                        self.ai.lines.lock().unwrap().clear();
+                    }
+                    let has = self.ai.current_session().is_some();
+                    if ui
+                        .add_enabled(has, egui::Button::new("✚ Nova conversa"))
+                        .on_hover_text("O próximo pedido começa do zero, sem lembrar do que foi dito antes")
+                        .clicked()
+                    {
+                        self.ai.new_conversation();
+                        self.ai.say("· conversa nova: o próximo pedido começa do zero");
+                    }
+                }
+                ui.checkbox(&mut self.ai.context, "Explicar o OpenStitch ao agente").on_hover_text("Coloca antes do pedido uma frase dizendo que ele controla este editor pelas ferramentas do OpenStitch");
+            });
+            ui.separator();
+            let lines = self.ai.lines.lock().unwrap().clone();
+            egui::ScrollArea::vertical().stick_to_bottom(true).auto_shrink([false, false]).show(ui, |ui| {
+                if lines.is_empty() {
+                    ui.label(RichText::new("O que o agente disser e fizer aparece aqui. Cada mudança no desenho entra no desfazer (Ctrl+Z).").weak());
+                }
+                for l in &lines {
+                    let t = RichText::new(l).monospace();
+                    let t = if l.starts_with('✗') || l.starts_with("  ✗") {
+                        t.color(Color32::from_rgb(220, 80, 70))
+                    } else if l.starts_with('▸') || l.starts_with('·') {
+                        t.weak()
+                    } else if l.starts_with('›') {
+                        t.strong()
+                    } else {
+                        t
+                    };
+                    ui.add(egui::Label::new(t).wrap());
+                }
+            });
+        });
+        if send {
+            self.ai_send();
+        }
+        if stop {
+            self.ai_stop();
+        }
+        if to_settings {
+            self.settings_open = true;
+        }
+        if !open {
+            self.ai.open = false;
+        }
+    }
+
+    // ------------------------------------------------------------ general settings
+
+    fn settings_window(&mut self, ctx: &egui::Context) {
+        use crate::assistant::KINDS;
+        if !self.settings_open {
+            return;
+        }
+        let mut open = true;
+        let mut dark = self.dark;
+        let mut allow = self.agent.is_some();
+        egui::Window::new("Configurações").open(&mut open).default_size([620.0, 520.0]).resizable(true).collapsible(false).show(ctx, |ui| {
+            egui::ScrollArea::vertical().auto_shrink([false, true]).show(ui, |ui| {
+                ui.heading("Aparência");
+                ui.checkbox(&mut dark, "Tema escuro (também escurece o tecido)");
+                ui.add_space(8.0);
+
+                ui.heading("Novo desenho");
+                ui.horizontal(|ui| {
+                    ui.label("Bastidor padrão:");
+                    let cur = HOOPS.iter().find(|h| h.1 == self.default_hoop.w && h.2 == self.default_hoop.h).map(|h| h.0.to_string()).unwrap_or_else(|| format!("{} × {} mm", self.default_hoop.w, self.default_hoop.h));
+                    egui::ComboBox::from_id_salt("default_hoop").selected_text(cur).width(150.0).show_ui(ui, |ui| {
+                        for h in HOOPS {
+                            if ui.selectable_label(self.default_hoop.w == h.1 && self.default_hoop.h == h.2, h.0).clicked() {
+                                self.default_hoop = Hoop { w: h.1, h: h.2 };
+                                save_setting("bastidor_padrao", serde_json::json!([h.1, h.2]));
+                            }
+                        }
+                    });
+                });
+                ui.label(RichText::new("Vale para Arquivo → Novo e para quando o programa abrir.").small().weak());
+                ui.add_space(8.0);
+
+                ui.heading("Agente de IA");
+                ui.checkbox(&mut allow, "Permitir agente de IA (conexão ao vivo com esta janela)");
+                ui.horizontal(|ui| {
+                    ui.label("Agente do assistente:");
+                    let mut kind = self.ai.kind;
+                    egui::ComboBox::from_id_salt("settings_ai_kind").selected_text(kind.label()).width(200.0).show_ui(ui, |ui| {
+                        for k in KINDS {
+                            ui.selectable_value(&mut kind, k, k.label());
+                        }
+                    });
+                    if kind != self.ai.kind {
+                        self.ai.kind = kind;
+                        self.ai.save();
+                    }
+                });
+                if ui.checkbox(&mut self.ai.context, "Explicar o OpenStitch ao agente antes do pedido").changed() {
+                    self.ai.save();
+                }
+                ui.add_space(4.0);
+                ui.label("Linha de comando de cada agente. Use {prompt} para o pedido, {openstitch} para este programa e {mcp_config} para o arquivo de configuração do MCP e {sessao} para a conversa em andamento. O programa é iniciado direto, sem terminal. Por segurança, o agente só pode usar as ferramentas do OpenStitch: não há ninguém para aprovar outros comandos.");
+                let mut changed = false;
+                for (i, k) in KINDS.into_iter().enumerate() {
+                    ui.add_space(4.0);
+                    if !k.runs_here() {
+                        ui.label(RichText::new(k.label()).strong());
+                        ui.label(RichText::new(k.help()).small());
+                        continue;
+                    }
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(k.label()).strong());
+                        let mark = if self.ai.found[i] { RichText::new("✔ encontrado").color(Color32::from_rgb(40, 170, 70)) } else { RichText::new("não encontrado").color(Color32::from_rgb(200, 130, 40)) };
+                        ui.label(mark.small());
+                        if !k.default_template().is_empty() && self.ai.templates[i] != k.default_template() && ui.small_button("Restaurar padrão").clicked() {
+                            self.ai.templates[i] = k.default_template().to_string();
+                            changed = true;
+                        }
+                    });
+                    let r = ui.add(egui::TextEdit::multiline(&mut self.ai.templates[i]).font(egui::TextStyle::Monospace).desired_rows(2).desired_width(f32::INFINITY));
+                    if r.changed() {
+                        changed = true;
+                    }
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Continuar a conversa ({sessao}; vazio = cada pedido começa do zero):").small());
+                        if !k.default_continue().is_empty() && self.ai.continues[i] != k.default_continue() && ui.small_button("Restaurar padrão").clicked() {
+                            self.ai.continues[i] = k.default_continue().to_string();
+                            changed = true;
+                        }
+                    });
+                    let r = ui.add(egui::TextEdit::multiline(&mut self.ai.continues[i]).font(egui::TextStyle::Monospace).desired_rows(2).desired_width(f32::INFINITY));
+                    if r.changed() {
+                        changed = true;
+                    }
+                }
+                if changed {
+                    self.ai.save();
+                    self.ai.check_programs();
+                }
+                ui.add_space(8.0);
+                if let Some(f) = settings_file() {
+                    ui.label(RichText::new(format!("Guardado em {}", f.display())).small().weak());
+                }
+            });
+        });
+        if dark != self.dark {
+            self.set_dark(dark);
+        }
+        if allow != self.agent.is_some() {
+            self.set_agent(allow);
+        }
+        if !open {
+            self.settings_open = false;
+        }
+    }
+
+    fn screenshot_step(&mut self, ctx: &egui::Context) {
+        let waiting = self.agent.is_some() && self.agent_last.is_empty();
+        let Some(shot) = &mut self.shot else { return };
+        shot.frame += 1;
+        ctx.request_repaint();
+        // with the agent allowed, the picture waits (up to ~20 s) for its first call
+        if waiting && shot.waited < 1200 && shot.frame > 100 {
+            shot.waited += 1;
+            shot.frame = 100;
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        if shot.frame >= 120 && !shot.requested {
+            shot.requested = true;
+            let slot = shot.result.clone();
+            ctx.request_screenshot(move |img| {
+                *slot.lock().unwrap() = Some(img);
+            });
+        }
+        let got = shot.result.lock().unwrap().take();
+        if let Some(img) = got {
+            let [w, h] = img.resolution();
+            let mut bytes = Vec::with_capacity(w * h * 4);
+            for px in img.pixels() {
+                bytes.extend_from_slice(&px.to_array());
+            }
+            if let Some(dir) = shot.path.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            if let Err(e) = image::save_buffer(&shot.path, &bytes, w as u32, h as u32, image::ColorType::Rgba8) {
+                eprintln!("screenshot: {e}");
+            }
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        if shot.frame > 1500 {
+            eprintln!("screenshot: no picture after 1500 frames");
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+
+    fn shortcuts(&mut self, ctx: &egui::Context) {
+        if ctx.egui_wants_keyboard_input() {
+            return;
+        }
+        let (m, keys, copy, cut, paste) = ctx.input(|i| {
+            let keys: Vec<egui::Key> = i
+                .events
+                .iter()
+                .filter_map(|e| match e {
+                    egui::Event::Key { key, pressed: true, .. } => Some(*key),
+                    _ => None,
+                })
+                .collect();
+            let copy = i.events.iter().any(|e| matches!(e, egui::Event::Copy));
+            let cut = i.events.iter().any(|e| matches!(e, egui::Event::Cut));
+            let paste = i.events.iter().find_map(|e| if let egui::Event::Paste(t) = e { Some(t.clone()) } else { None });
+            (i.modifiers, keys, copy, cut, paste)
+        });
+        if copy {
+            self.copy();
+        }
+        if cut {
+            self.copy();
+            self.delete_selected();
+        }
+        let pasted = paste.is_some();
+        if let Some(t) = paste {
+            self.paste_text(&t);
+        }
+        for k in keys {
+            use egui::Key::*;
+            match k {
+                Delete | Backspace => {
+                    if let (Tool::Guide, Some((i, k))) = (self.tool, self.guide_ok(self.guide_sel)) {
+                        self.delete_guide(i, k);
+                    } else if self.tool == Tool::Guide {
+                        self.status = "Clique sobre uma linha de orientação para escolhê-la; depois Delete apaga só ela".into();
+                    } else if self.tool == Tool::Nodes && self.nodes_sel.len() > 1 {
+                        self.delete_nodes();
+                    } else if self.tool == Tool::Nodes && self.node_sel.is_some() {
+                        self.delete_node();
+                    } else {
+                        self.delete_selected();
+                    }
+                }
+                Z if m.command && m.shift => self.redo(),
+                Z if m.command => self.undo(),
+                Y if m.command => self.redo(),
+                C if m.command && !copy => self.copy(),
+                X if m.command && !cut => {
+                    self.copy();
+                    self.delete_selected();
+                }
+                V if m.command && !pasted => self.paste(None),
+                D if m.command => self.duplicate(),
+                G if m.command && m.shift => self.ungroup_selected(),
+                G if m.command => self.group_selected(),
+                A if m.command => {
+                    self.sel = self.pickable();
+                    let locked = self.items.iter().filter(|i| i.locked).count();
+                    if locked > 0 {
+                        self.status = format!("Tudo selecionado, menos {locked} objeto(s) travado(s)");
+                    }
+                }
+                S if m.command => {
+                    let n = self.doc_name.clone();
+                    self.files.show_for(Purpose::SaveProject, &n)
+                }
+                E if m.command => {
+                    let n = self.doc_name.clone();
+                    self.files.show_for(Purpose::ExportPes, &n)
+                }
+                O if m.command => self.files.show_for(Purpose::Import, ""),
+                Escape => {
+                    if !self.pen.is_empty() {
+                        self.pen.clear();
+                    } else if self.guide_ok(self.guide_sel).is_some() {
+                        self.guide_sel = None;
+                        self.status = "Linha de orientação desmarcada".into();
+                    } else {
+                        self.sel.clear();
+                        self.node_sel = None;
+                        self.tool = Tool::Select;
+                    }
+                }
+                Enter if self.tool == Tool::Pen => self.finish_pen(false),
+                Tab if self.items.iter().any(|i| !i.locked) => {
+                    let n = self.items.len();
+                    let mut next = match self.sel.last().copied() {
+                        Some(c) if m.shift => (c + n - 1) % n,
+                        Some(c) => (c + 1) % n,
+                        None => 0,
+                    };
+                    for _ in 0..n {
+                        if !self.items[next].locked {
+                            break;
+                        }
+                        next = if m.shift { (next + n - 1) % n } else { (next + 1) % n };
+                    }
+                    self.sel = vec![next];
+                    self.expand_groups();
+                    self.node_sel = None;
+                    self.run_pick = 0;
+                }
+                ArrowLeft | ArrowRight | ArrowUp | ArrowDown if !self.sel.is_empty() || !self.nodes_sel.is_empty() => {
+                    let s = if m.shift { ARROW_STEP_BIG } else { ARROW_STEP };
+                    let (dx, dy) = match k {
+                        ArrowLeft => (-s, 0.0),
+                        ArrowRight => (s, 0.0),
+                        ArrowUp => (0.0, -s),
+                        _ => (0.0, s),
+                    };
+                    if self.tool == Tool::Nodes && (!self.nodes_sel.is_empty() || self.node_sel.is_some()) {
+                        self.move_nodes(dx, dy);
+                    } else {
+                        self.transform_selected(Affine::translate(dx, dy));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn ribbon(&mut self, ui: &mut egui::Ui) {
+        let fill = self.theme().ribbon;
+        egui::Panel::top("ribbon").frame(egui::Frame::NONE.fill(fill).inner_margin(4)).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.menu_button(RichText::new("☰ Arquivo").strong(), |ui| {
+                    if ui.button("🗋 Novo").clicked() {
+                        self.new_doc();
+                        ui.close();
+                    }
+                    if ui.button("📂 Abrir / importar…").clicked() {
+                        self.files.show_for(Purpose::Import, "");
+                        ui.close();
+                    }
+                    if ui.button("💾 Salvar projeto…").clicked() {
+                        let n = self.doc_name.clone();
+                        self.files.show_for(Purpose::SaveProject, &n);
+                        ui.close();
+                    }
+                    ui.separator();
+                    if ui.button("⮊ Exportar PES…").clicked() {
+                        let n = self.doc_name.clone();
+                        self.files.show_for(Purpose::ExportPes, &n);
+                        ui.close();
+                    }
+                    if ui.button("⮊ Exportar PEC…").clicked() {
+                        let n = self.doc_name.clone();
+                        self.files.show_for(Purpose::ExportPec, &n);
+                        ui.close();
+                    }
+                    ui.separator();
+                    let mut allow = self.agent.is_some();
+                    if ui
+                        .checkbox(&mut allow, "Permitir agente de IA")
+                        .on_hover_text("Um agente de IA ligado pelo MCP (por exemplo, o Claude Code) passa a trabalhar neste desenho, ao vivo. Só programas deste computador e deste usuário conseguem se conectar. Tudo o que ele fizer pode ser desfeito com Ctrl+Z.")
+                        .changed()
+                    {
+                        self.set_agent(allow);
+                    }
+                    if ui.button("💬 Assistente de IA…").on_hover_text("Escreva um pedido e escolha o agente (Claude Code, Codex…); ele trabalha neste desenho").clicked() {
+                        self.open_assistant();
+                        ui.close();
+                    }
+                    ui.separator();
+                    if ui.button("⚙ Configurações…").clicked() {
+                        self.settings_open = true;
+                        self.ai.check_programs();
+                        ui.close();
+                    }
+                    ui.separator();
+                    if ui.button("Sair").clicked() {
+                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                });
+                ui.separator();
+                // quick access toolbar
+                if small(ui, "🗋").on_hover_text("Novo").clicked() {
+                    self.new_doc();
+                }
+                if small(ui, "📂").on_hover_text("Abrir / importar").clicked() {
+                    self.files.show_for(Purpose::Import, "");
+                }
+                if small(ui, "💾").on_hover_text("Salvar projeto").clicked() {
+                    let n = self.doc_name.clone();
+                    self.files.show_for(Purpose::SaveProject, &n);
+                }
+                if small(ui, "⟲").on_hover_text("Desfazer (Ctrl+Z)").clicked() {
+                    self.undo();
+                }
+                if small(ui, "⟳").on_hover_text("Refazer (Ctrl+Y)").clicked() {
+                    self.redo();
+                }
+                ui.separator();
+                for (t, label) in [(Tab::Home, "Início"), (Tab::Arrange, "Organizar"), (Tab::Image, "Imagem"), (Tab::View, "Exibir"), (Tab::Shape, "Forma")] {
+                    ui.selectable_value(&mut self.tab, t, RichText::new(label).size(14.0));
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let mut dark = self.dark;
+                    if ui.selectable_label(dark, if dark { "☾" } else { "☀" }).on_hover_text("Tema escuro / claro").clicked() {
+                        dark = !dark;
+                        self.set_dark(dark);
+                    }
+                    let c = ui.visuals().weak_text_color();
+                    ui.label(RichText::new(format!("{}  —  OpenStitch", self.doc_name)).color(c));
+                });
+            });
+            ui.add_space(2.0);
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+            ui.horizontal_top(|ui| match self.tab {
+                Tab::Home => self.tab_home(ui),
+                Tab::Arrange => self.tab_arrange(ui),
+                Tab::Image => self.tab_image(ui),
+                Tab::View => self.tab_view(ui),
+                Tab::Shape => self.tab_shape(ui),
+            });
+        });
+    }
+
+    fn tab_home(&mut self, ui: &mut egui::Ui) {
+        group(ui, "Selecionar", |ui| {
+            if big(ui, "⬉", "Selecionar", self.tool == Tool::Select).clicked() {
+                self.tool = Tool::Select;
+            }
+        });
+        group(ui, "Área de transferência", |ui| {
+            ui.vertical(|ui| {
+                if small(ui, "✂ Recortar").clicked() {
+                    self.copy();
+                    self.delete_selected();
+                }
+                if small(ui, "🗐 Copiar").clicked() {
+                    self.copy();
+                }
+                if small(ui, "📋 Colar").clicked() {
+                    self.paste(None);
+                }
+            });
+            ui.vertical(|ui| {
+                if small(ui, "📑 Duplicar").on_hover_text("Ctrl+D").clicked() {
+                    self.duplicate();
+                }
+                if small(ui, "🗑 Excluir").clicked() {
+                    self.delete_selected();
+                }
+                if small(ui, "🖌 Colar atributos").on_hover_text("Aplica a costura do objeto copiado aos selecionados").clicked() {
+                    self.paste_attributes();
+                }
+            });
+        });
+        group(ui, "Ferramentas", |ui| {
+            if big(ui, "A", "Texto", self.tool == Tool::Text).clicked() {
+                self.tool = Tool::Text;
+                self.side = Side::Text;
+            }
+            if big(ui, "▭", "Retângulo", self.tool == Tool::Rect).on_hover_text("Arraste para desenhar; com Shift sai um quadrado. Cantos arredondados: aba Forma").clicked() {
+                self.tool = Tool::Rect;
+            }
+            if big(ui, "◯", "Elipse", self.tool == Tool::Ellipse).on_hover_text("Arraste para desenhar; com Shift sai um círculo").clicked() {
+                self.tool = Tool::Ellipse;
+            }
+            if big(ui, "◔", "Arco", self.tool == Tool::Arc).on_hover_text("Arco, leque ou corda: escolha o tipo e os ângulos na aba Forma, depois arraste. Shift: circular").clicked() {
+                self.tool = Tool::Arc;
+            }
+            if big(ui, "✒", "Linha/curva", self.tool == Tool::Pen).clicked() {
+                self.tool = Tool::Pen;
+                self.pen.clear();
+            }
+            if big(ui, "✏", "Lápis", self.tool == Tool::Pencil).on_hover_text("Desenhe à mão livre; o traço é suavizado ao soltar. Terminando perto do começo, fecha a forma").clicked() {
+                self.tool = Tool::Pencil;
+            }
+            if big(ui, "↗", "Orientação", self.tool == Tool::Guide)
+                .on_hover_text("Orientação manual: arraste linhas atravessando o objeto; os pontos seguem cada linha e mudam suavemente entre elas. Botão direito sobre uma linha apaga.")
+                .clicked()
+            {
+                self.tool = Tool::Guide;
+                self.side = Side::Sewing;
+            }
+            if big(ui, "🔪", "Faca", self.tool == Tool::Knife)
+                .on_hover_text("Faca: arraste uma linha atravessando o objeto para cortá-lo em pedaços. Com objetos selecionados, corta só eles; sem seleção, corta tudo o que a linha atravessar. Shift: ângulos de 15 em 15°.")
+                .clicked()
+            {
+                self.tool = Tool::Knife;
+                self.status = "Faca: arraste uma linha atravessando o objeto de um lado ao outro".into();
+            }
+            ui.vertical(|ui| {
+                if small(ui, "🔍+ Aproximar").clicked() {
+                    self.zoom *= 1.25;
+                }
+                if small(ui, "🔍− Afastar").clicked() {
+                    self.zoom /= 1.25;
+                }
+                if small(ui, if self.tool == Tool::Pan { "✋ Mover vista ✔" } else { "✋ Mover vista" }).clicked() {
+                    self.tool = Tool::Pan;
+                }
+            });
+        });
+        group(ui, "Importar", |ui| {
+            if big(ui, "⮈", "Importar", false).on_hover_text("PES, PEC, SVG, PNG, JPG").clicked() {
+                self.files.show_for(Purpose::Import, "");
+            }
+            let on = self.left_tab == LeftTab::Shapes;
+            if big(ui, "★", "Formas", on).on_hover_text("Biblioteca de formas prontas (estrelas, corações, setas, flores, animais…): clique ou arraste para a tela").clicked() {
+                self.left_tab = if on { LeftTab::Order } else { LeftTab::Shapes };
+            }
+        });
+        group(ui, "Editar", |ui| {
+            ui.vertical(|ui| {
+                if small(ui, "↻ Girar 90°").clicked() {
+                    let c = self.sel_bbox().center();
+                    self.transform_selected(Affine::rotate_about(c, std::f64::consts::FRAC_PI_2));
+                }
+                if small(ui, "↔ Espelhar horizontal").clicked() {
+                    let c = self.sel_bbox().center();
+                    self.transform_selected(Affine::scale_about(c, -1.0, 1.0));
+                }
+                if small(ui, "↕ Espelhar vertical").clicked() {
+                    let c = self.sel_bbox().center();
+                    self.transform_selected(Affine::scale_about(c, 1.0, -1.0));
+                }
+            });
+            ui.vertical(|ui| {
+                if small(ui, "🎯 Centralizar").clicked() {
+                    let c = self.sel_bbox().center();
+                    self.transform_selected(Affine::translate(-c.x, -c.y));
+                }
+                if small(ui, "🎨 Otimizar ordem").clicked() {
+                    self.optimize_order();
+                }
+                if small(ui, "⛶ Ajustar à tela").clicked() {
+                    self.fit_pending = true;
+                }
+            });
+        });
+        group(ui, "Objetos", |ui| {
+            ui.vertical(|ui| {
+                if small(ui, "✂ Separar objetos").on_hover_text("Divide a forma selecionada em objetos que podem ser editados um a um").clicked() {
+                    self.break_apart();
+                }
+                if small(ui, "🔗 Combinar objetos").on_hover_text("Guarda os objetos selecionados num só, sem mudar o desenho de cada um (para fundir as áreas, use Organizar → Unir)").clicked() {
+                    self.combine();
+                }
+                if small(ui, "🔪 Faca").on_hover_text("Arraste uma linha atravessando o objeto para cortá-lo em pedaços").clicked() {
+                    self.tool = Tool::Knife;
+                    self.status = "Faca: arraste uma linha atravessando o objeto de um lado ao outro".into();
+                }
+                ui.label(RichText::new("Tab: próximo objeto").small());
+            });
+            ui.vertical(|ui| {
+                if small(ui, "▣ Agrupar").on_hover_text("Ctrl+G").clicked() {
+                    self.group_selected();
+                }
+                if small(ui, "⬚ Desagrupar").on_hover_text("Ctrl+Shift+G (num bordado PES de várias cores, separa por cor)").clicked() {
+                    self.ungroup_selected();
+                }
+                if small(ui, "🎨 Dividir por cor").on_hover_text("Separa um bordado em um objeto por cor").clicked() {
+                    self.divide_by_color();
+                }
+            });
+        });
+        group(ui, "Bordado", |ui| {
+            if big(ui, "⚙", "Bastidor", false).on_hover_text("Configurações do desenho").clicked() {
+                self.design_dlg = true;
+            }
+            if big(ui, "⮊", "Salvar PES", false).clicked() {
+                let n = self.doc_name.clone();
+                self.files.show_for(Purpose::ExportPes, &n);
+            }
+        });
+    }
+
+    fn tab_image(&mut self, ui: &mut egui::Ui) {
+        group(ui, "Imagem de fundo", |ui| {
+            if big(ui, "🖼", "Abrir modelo", false).on_hover_text("Imagem de fundo para desenhar por cima").clicked() {
+                self.files.show_for(Purpose::TemplateImage, "");
+            }
+            let mut remove = false;
+            if let Some(t) = &mut self.template {
+                ui.vertical(|ui| {
+                    ui.checkbox(&mut t.visible, "Mostrar modelo");
+                    ui.add(egui::Slider::new(&mut t.opacity, 0.05..=1.0).text("Opacidade"));
+                    ui.add(egui::Slider::new(&mut t.width_mm, 10.0..=400.0).text("Largura mm"));
+                    ui.label(RichText::new("Alt + arrastar move a imagem").small());
+                });
+                if small(ui, "🗑 Remover modelo").clicked() {
+                    remove = true;
+                }
+            }
+            if remove {
+                self.template = None;
+            }
+        });
+        group(ui, "Assistente de pontos", |ui| {
+            if big(ui, "✨", "Imagem → pontos", false).on_hover_text("Transforma uma imagem PNG/JPG em pontos de bordado").clicked() {
+                self.files.show_for(Purpose::Import, "");
+            }
+        });
+    }
+
+    fn tab_view(&mut self, ui: &mut egui::Ui) {
+        group(ui, "Visualização", |ui| {
+            ui.vertical(|ui| {
+                ui.checkbox(&mut self.show_stitches, "Mostrar pontos");
+                ui.checkbox(&mut self.realistic, "Visual realista");
+                let mut dark = self.dark;
+                if ui.checkbox(&mut dark, "Tema escuro").changed() {
+                    self.set_dark(dark);
+                }
+            });
+            ui.vertical(|ui| {
+                ui.checkbox(&mut self.show_outlines, "Mostrar contornos");
+                ui.checkbox(&mut self.show_jumps, "Mostrar saltos");
+            });
+        });
+        group(ui, "Grade", |ui| {
+            ui.vertical(|ui| {
+                ui.checkbox(&mut self.show_grid, "Mostrar grade");
+                ui.checkbox(&mut self.snap, "Ajustar à grade");
+            });
+            ui.add(egui::DragValue::new(&mut self.grid_mm).range(1.0..=50.0).suffix(" mm"));
+        });
+        group(ui, "Zoom", |ui| {
+            if small(ui, "🔍+").clicked() {
+                self.zoom *= 1.25;
+            }
+            if small(ui, "🔍−").clicked() {
+                self.zoom /= 1.25;
+            }
+            if small(ui, "⛶ Ajustar").clicked() {
+                self.fit_pending = true;
+            }
+            if small(ui, "1:1").on_hover_text("Tamanho real aproximado").clicked() {
+                self.zoom = 3.78;
+            }
+        });
+        group(ui, "Bastidor", |ui| {
+            self.hoop_combo(ui);
+        });
+    }
+
+    fn hoop_combo(&mut self, ui: &mut egui::Ui) {
+        let cur = HOOPS
+            .iter()
+            .find(|h| h.1 == self.hoop.w && h.2 == self.hoop.h)
+            .map(|h| h.0.to_string())
+            .unwrap_or_else(|| format!("{} × {} mm", self.hoop.w, self.hoop.h));
+        egui::ComboBox::from_id_salt("hoop").selected_text(cur).width(150.0).show_ui(ui, |ui| {
+            for h in HOOPS {
+                if ui.selectable_label(self.hoop.w == h.1 && self.hoop.h == h.2, h.0).clicked() {
+                    self.hoop = Hoop { w: h.1, h: h.2 };
+                    self.fit_pending = true;
+                }
+            }
+        });
+    }
+
+    fn tab_arrange(&mut self, ui: &mut egui::Ui) {
+        group(ui, "Seleção", |ui| {
+            if big(ui, "◯", "Laço", self.lasso)
+                .on_hover_text("Ligado: arraste desenhando uma volta livre em torno do que quer escolher (objetos, ou pontos com Editar pontos). Desligado: arraste um retângulo.")
+                .clicked()
+            {
+                self.lasso = !self.lasso;
+                if self.tool != Tool::Nodes {
+                    self.tool = Tool::Select;
+                }
+            }
+            ui.vertical(|ui| {
+                let any_locked = self.items.iter().any(|i| i.locked);
+                if small(ui, "🔒 Travar").on_hover_text("Os objetos selecionados não podem mais ser escolhidos nem movidos (o cadeado na lista de ordem destrava)").clicked() {
+                    let s = self.sel.clone();
+                    self.set_lock(s, true);
+                }
+                if ui.add_enabled(any_locked, egui::Button::new("🔓 Destravar tudo").small()).on_hover_text("Destrava todos os objetos travados").clicked() {
+                    let all: Vec<usize> = (0..self.items.len()).filter(|&i| self.items[i].locked).collect();
+                    self.set_lock(all, false);
+                }
+                ui.label(RichText::new("Setas: 0,5 mm · Shift: 5 mm").small());
+            });
+        });
+        group(ui, "Formas", |ui| {
+            if big(ui, "⬤", "Unir", false).on_hover_text("Funde as formas fechadas selecionadas numa só, com o contorno de fora (o que se sobrepõe vira uma área só)").clicked() {
+                self.weld_sel();
+            }
+            if big(ui, "◐", "Interseção", false).on_hover_text("Deixa só a parte que todas as formas selecionadas cobrem").clicked() {
+                self.intersect_sel();
+            }
+            ui.vertical(|ui| {
+                if small(ui, "✂ Remover sobreposição").on_hover_text("Recorta de cada forma selecionada o que as de cima (também selecionadas) cobrem, para não bordar duas vezes no mesmo lugar").clicked() {
+                    self.remove_overlap_sel();
+                }
+                if small(ui, "◌ Região → linha").on_hover_text("A área preenchida vira só o contorno costurado").clicked() {
+                    self.region_to_line_sel();
+                }
+                if small(ui, "☰ Linhas paralelas…").on_hover_text("Cria contornos a uma distância fixa, por fora ou por dentro da forma").clicked() {
+                    self.open_arrange(ArrKind::Offset);
+                }
+            });
+        });
+        group(ui, "Cópias", |ui| {
+            if big(ui, "↔", "Espelhada", self.arr.open && self.arr.kind == ArrKind::Mirror).on_hover_text("Uma cópia virada, encostada ao lado escolhido").clicked() {
+                self.open_arrange(ArrKind::Mirror);
+            }
+            if big(ui, "➡", "Em linha", self.arr.open && self.arr.kind == ArrKind::Line).on_hover_text("Cópias em fila, com espaço e ângulo").clicked() {
+                self.open_arrange(ArrKind::Line);
+            }
+            if big(ui, "▦", "Em grade", self.arr.open && self.arr.kind == ArrKind::Grid).on_hover_text("Cópias em linhas e colunas").clicked() {
+                self.open_arrange(ArrKind::Grid);
+            }
+            if big(ui, "◎", "Em círculo", self.arr.open && self.arr.kind == ArrKind::Circle).on_hover_text("Cópias em volta de um círculo ou elipse, girando junto ou não").clicked() {
+                self.open_arrange(ArrKind::Circle);
+            }
+            if big(ui, "✿", "Floral", self.arr.open && self.arr.kind == ArrKind::Floral).on_hover_text("Uma pétala vira flor: cópias em volta de um centro, unidas numa forma").clicked() {
+                self.open_arrange(ArrKind::Floral);
+            }
+        });
+    }
+
+    fn tab_shape(&mut self, ui: &mut egui::Ui) {
+        group(ui, "Selecionar", |ui| {
+            if big(ui, "⬉", "Selecionar", self.tool == Tool::Select).clicked() {
+                self.tool = Tool::Select;
+            }
+            if big(ui, "◆", "Editar pontos", self.tool == Tool::Nodes).clicked() {
+                self.tool = Tool::Nodes;
+            }
+        });
+        group(ui, "Desenhar", |ui| {
+            if big(ui, "▭", "Retângulo", self.tool == Tool::Rect).on_hover_text("Arraste; Shift faz um quadrado").clicked() {
+                self.tool = Tool::Rect;
+            }
+            if big(ui, "◔", "Arco", self.tool == Tool::Arc).on_hover_text("Arraste a caixa do arco; Shift deixa circular").clicked() {
+                self.tool = Tool::Arc;
+            }
+            if big(ui, "✏", "Lápis", self.tool == Tool::Pencil).on_hover_text("Traço à mão livre, suavizado ao soltar").clicked() {
+                self.tool = Tool::Pencil;
+            }
+            ui.vertical(|ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Cantos").on_hover_text("Raio dos cantos dos novos retângulos (0 = cantos retos). Para mudar um já desenhado, use o painel Costura → Medidas");
+                    ui.add(egui::DragValue::new(&mut self.corner_r).range(0.0..=200.0).speed(0.1).suffix(" mm"));
+                });
+                ui.horizontal(|ui| {
+                    egui::ComboBox::from_id_salt("arc_kind").selected_text(self.arc_kind.label()).width(70.0).show_ui(ui, |ui| {
+                        for k in ArcKind::ALL {
+                            ui.selectable_value(&mut self.arc_kind, k, k.label());
+                        }
+                    })
+                    .response
+                    .on_hover_text("Arco: só a curva. Leque: fatia, fechada pelo centro. Corda: fechada por uma reta entre as pontas");
+                    ui.add(egui::DragValue::new(&mut self.arc_start).range(-360.0..=360.0).speed(1.0).suffix("°")).on_hover_text("Ângulo inicial (0 = direita, 90 = embaixo)");
+                    ui.label("a");
+                    ui.add(egui::DragValue::new(&mut self.arc_end).range(-360.0..=360.0).speed(1.0).suffix("°")).on_hover_text("Ângulo final, no sentido do relógio");
+                });
+                ui.checkbox(&mut self.pencil_close, "Lápis: fechar a forma").on_hover_text("Ligado: o traço do lápis sempre vira uma forma fechada, com preenchimento");
+            });
+        });
+        group(ui, "Editar ponto", |ui| {
+            ui.vertical(|ui| {
+                if small(ui, "✖ Excluir ponto").clicked() {
+                    self.delete_node();
+                }
+                if small(ui, "~ Ponto suave").clicked() {
+                    self.edit_node(|sp, i| {
+                        let n = sp.nodes.len();
+                        let prev = sp.nodes[(i + n - 1) % n].p;
+                        let next = sp.nodes[(i + 1) % n].p;
+                        let q = sp.nodes[i].p;
+                        let d = (next - prev).norm();
+                        sp.nodes[i].cin = q - d * (q.dist(prev) / 3.0);
+                        sp.nodes[i].cout = q + d * (q.dist(next) / 3.0);
+                    });
+                }
+                if small(ui, "◆ Ponto de canto").clicked() {
+                    self.edit_node(|sp, i| {
+                        let q = sp.nodes[i].p;
+                        sp.nodes[i].cin = q;
+                        sp.nodes[i].cout = q;
+                    });
+                }
+            });
+            ui.vertical(|ui| {
+                if small(ui, "◯ Abrir/fechar caminho").clicked() {
+                    self.edit_node(|sp, _| sp.closed = !sp.closed);
+                }
+                if small(ui, "↔ Inverter direção").clicked() {
+                    self.edit_node(|sp, _| *sp = sp.reversed());
+                }
+                if small(ui, "✄ Dividir no ponto").on_hover_text("Contorno fechado: abre no ponto escolhido. Linha aberta: corta em duas linhas nesse ponto").clicked() {
+                    self.split_at_point();
+                }
+                ui.label(RichText::new("Duplo clique na linha: novo ponto · Shift+clique ou arraste em volta: vários pontos").small());
+            });
+        });
+        group(ui, "Costura", |ui| {
+            let shapes = self.selected_shapes();
+            let old = shapes.first().and_then(|i| shape_sew(&self.items, *i)).unwrap_or_else(|| self.defaults.clone());
+            let mut new = old.clone();
+            ui.vertical(|ui| {
+                ui.horizontal(|ui| {
+                    let (r, _) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), Sense::hover());
+                    ui.painter().rect_filled(r, 2.0, c32(new.line_color));
+                    egui::ComboBox::from_id_salt("rib_line").selected_text(new.line.label()).width(190.0).show_ui(ui, |ui| {
+                        for k in LineKind::ALL {
+                            ui.selectable_value(&mut new.line, k, k.label());
+                        }
+                    });
+                });
+                ui.horizontal(|ui| {
+                    let (r, _) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), Sense::hover());
+                    ui.painter().rect_filled(r, 2.0, c32(new.fill_color));
+                    egui::ComboBox::from_id_salt("rib_fill").selected_text(new.fill.label()).width(190.0).show_ui(ui, |ui| {
+                        for k in FillKind::ALL {
+                            ui.selectable_value(&mut new.fill, k, k.label());
+                        }
+                    });
+                });
+            });
+            if old.line != new.line || old.fill != new.fill {
+                self.apply_sewing(&old, &new, true);
+            }
+        });
+        group(ui, "Objetos", |ui| {
+            if big(ui, "✂", "Separar", false).on_hover_text("Divide a forma em objetos independentes").clicked() {
+                self.break_apart();
+            }
+            if big(ui, "🔗", "Combinar", false).on_hover_text("Guarda os objetos selecionados num só, sem mudar o desenho de cada um").clicked() {
+                self.combine();
+            }
+            if big(ui, "⬤", "Unir", false).on_hover_text("Funde as formas fechadas selecionadas numa só área").clicked() {
+                self.weld_sel();
+            }
+        });
+        group(ui, "Converter", |ui| {
+            if big(ui, "⋯", "Fixar pontos", false).on_hover_text("Transforma a forma em pontos fixos (não editáveis como vetor)").clicked() {
+                self.convert_to_stitches();
+            }
+        });
+    }
+
+    fn status_bar(&mut self, ui: &mut egui::Ui) {
+        let fill = self.theme().status;
+        egui::Panel::bottom("status").frame(egui::Frame::NONE.fill(fill).inner_margin(egui::Margin::symmetric(8, 3))).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let st = stitch::stats(&self.runs);
+                let (w, h) = if st.bbox.is_valid() { (st.bbox.w(), st.bbox.h()) } else { (0.0, 0.0) };
+                let minutes = st.stitches as f64 / 600.0 + st.colors.saturating_sub(1) as f64 * 0.5;
+                ui.label(format!("Pontos: {}", st.stitches));
+                ui.separator();
+                ui.label(format!("Cores: {}", st.colors));
+                ui.separator();
+                ui.label(format!("Tamanho: {:.1} × {:.1} mm", w, h));
+                ui.separator();
+                ui.label(format!("Bastidor: {} × {} mm", self.hoop.w, self.hoop.h));
+                let hw = self.hoop.w / 2.0 + 0.01;
+                let hh = self.hoop.h / 2.0 + 0.01;
+                if st.bbox.is_valid() && (st.bbox.min.x < -hw || st.bbox.max.x > hw || st.bbox.min.y < -hh || st.bbox.max.y > hh) {
+                    ui.colored_label(Color32::from_rgb(200, 30, 30), "⚠ fora do bastidor");
+                }
+                ui.separator();
+                ui.label(format!("Tempo ≈ {:.0} min", minutes.ceil()));
+                if let Some(link) = &self.agent {
+                    ui.separator();
+                    if link.clients() > 0 {
+                        let last = if self.agent_last.is_empty() { String::new() } else { format!(" · último: {}", self.agent_last) };
+                        ui.colored_label(Color32::from_rgb(40, 170, 70), format!("● Agente de IA conectado{last}")).on_hover_text("Desligue em Arquivo → Permitir agente de IA");
+                    } else {
+                        ui.colored_label(Color32::from_rgb(150, 150, 150), "○ Agente de IA permitido (aguardando)").on_hover_text("Conecte o agente pelo MCP (veja o README); desligue em Arquivo → Permitir agente de IA");
+                    }
+                }
+                ui.separator();
+                if let Some(c) = self.cursor_mm {
+                    ui.label(format!("x {:.1}  y {:.1} mm", c.x, c.y));
+                    ui.separator();
+                }
+                ui.label(format!("Zoom {:.0}%", self.zoom / 3.78 * 100.0));
+                ui.separator();
+                ui.label(&self.status);
+            });
+        });
+    }
+
+    fn simulator(&mut self, ui: &mut egui::Ui) {
+        let fill = self.theme().sim;
+        egui::Panel::bottom("sim").frame(egui::Frame::NONE.fill(fill).inner_margin(egui::Margin::symmetric(8, 4))).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let n = self.stream.len();
+                ui.label(RichText::new("Simulador de pontos").strong());
+                if ui.button("⏮").on_hover_text("Início").clicked() {
+                    self.sim_pos = 0.0;
+                    self.sim_playing = false;
+                }
+                let play = if self.sim_playing { "⏸" } else { "▶" };
+                if ui.button(play).on_hover_text("Reproduzir a costura").clicked() {
+                    self.sim_playing = !self.sim_playing;
+                    if self.sim_playing && self.sim_pos >= n as f64 {
+                        self.sim_pos = 0.0;
+                    }
+                }
+                if ui.button("⏭").on_hover_text("Fim").clicked() {
+                    self.sim_pos = f64::MAX;
+                    self.sim_playing = false;
+                }
+                let mut pos = self.sim_pos.min(n as f64) as usize;
+                ui.spacing_mut().slider_width = (ui.available_width() - 230.0).max(100.0);
+                if ui.add(egui::Slider::new(&mut pos, 0..=n.max(1)).show_value(false)).changed() {
+                    self.sim_pos = if pos >= n { f64::MAX } else { pos as f64 };
+                }
+                ui.label(format!("{pos}/{n}"));
+                ui.spacing_mut().slider_width = 70.0;
+                ui.label("Vel.");
+                ui.add(egui::Slider::new(&mut self.sim_speed, 50.0..=5000.0).logarithmic(true).show_value(false)).on_hover_text("Velocidade");
+            });
+        });
+    }
+
+    // ------------------------------------------------------------ shape library
+
+    fn lib_thumb(&mut self, ctx: &egui::Context, i: usize) -> Option<egui::TextureHandle> {
+        if let Some(t) = self.lib_thumbs.get(&i) {
+            return Some(t.clone());
+        }
+        let e = self.lib.as_ref()?.entries.get(i)?;
+        let rgba = shapelib::thumbnail(&e.items, LIB_THUMB_PX);
+        let img = egui::ColorImage::from_rgba_unmultiplied([LIB_THUMB_PX, LIB_THUMB_PX], &rgba);
+        let t = ctx.load_texture(format!("forma-{i}"), img, egui::TextureOptions::LINEAR);
+        self.lib_thumbs.insert(i, t.clone());
+        Some(t)
+    }
+
+    fn reload_library(&mut self) {
+        self.lib = Some(shapelib::Library::load());
+        self.lib_thumbs.clear();
+        self.lib_drag = None;
+        if let Some(c) = &self.lib_cat {
+            if !self.lib.as_ref().is_some_and(|l| l.categories().iter().any(|x| &x.0 == c)) {
+                self.lib_cat = None;
+            }
+        }
+    }
+
+    /// Put library shape `i` with its middle at `at` (mm).
+    fn add_from_library(&mut self, i: usize, at: P) {
+        let Some(e) = self.lib.as_ref().and_then(|l| l.entries.get(i)) else { return };
+        let label = e.label.clone();
+        let mut new = e.place(at, self.lib_size, None);
+        if new.len() > 1 {
+            let g = shapelib::next_group(&self.items);
+            for it in &mut new {
+                it.group = Some(g);
+            }
+        }
+        let n = new.len();
+        self.add_items(new, false);
+        self.status = if n > 1 { format!("\"{label}\": {n} peças, agrupadas") } else { format!("\"{label}\" posta na tela") };
+    }
+
+    fn shapes_panel(&mut self, ui: &mut egui::Ui) {
+        if self.lib.is_none() {
+            self.reload_library();
+        }
+        ui.add(egui::TextEdit::singleline(&mut self.lib_query).hint_text("Buscar forma…").desired_width(f32::INFINITY)).on_hover_text("Procura pelo nome; acentos e maiúsculas não importam");
+        let cats = self.lib.as_ref().map(|l| l.categories()).unwrap_or_default();
+        let shown = self.lib_cat.as_ref().and_then(|c| cats.iter().find(|x| &x.0 == c)).map(|x| x.1.clone()).unwrap_or_else(|| "Todas as categorias".into());
+        egui::ComboBox::from_id_salt("lib_cat").selected_text(shown).width(ui.available_width() - 8.0).show_ui(ui, |ui| {
+            ui.selectable_value(&mut self.lib_cat, None, "Todas as categorias");
+            for (k, l) in &cats {
+                ui.selectable_value(&mut self.lib_cat, Some(k.clone()), l);
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label("Tamanho");
+            ui.add(egui::DragValue::new(&mut self.lib_size).range(5.0..=300.0).speed(0.5).suffix(" mm")).on_hover_text("Lado maior da forma ao pô-la na tela; depois dá para mudar como qualquer objeto");
+        });
+        ui.separator();
+        let found = self.lib.as_ref().map(|l| l.search(self.lib_cat.as_deref(), &self.lib_query)).unwrap_or_default();
+        let ctx = ui.ctx().clone();
+        let mut add: Option<usize> = None;
+        let foot = 64.0;
+        egui::ScrollArea::vertical().max_height((ui.available_height() - foot).max(80.0)).auto_shrink([false, false]).show(ui, |ui| {
+            if found.is_empty() {
+                ui.label(RichText::new("Nenhuma forma com esse nome.").weak());
+            }
+            ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+            ui.horizontal_wrapped(|ui| {
+                for &i in &found {
+                    let (rect, resp) = ui.allocate_exact_size(egui::vec2(52.0, 52.0), Sense::click_and_drag());
+                    if !ui.is_rect_visible(rect) {
+                        continue;
+                    }
+                    let hot = resp.hovered() || self.lib_drag == Some(i);
+                    ui.painter().rect_filled(rect, 4.0, if hot { Color32::from_rgb(225, 236, 252) } else { Color32::WHITE });
+                    ui.painter().rect_stroke(rect, 4.0, Stroke::new(1.0, if hot { Color32::from_rgb(60, 110, 220) } else { Color32::from_gray(205) }), StrokeKind::Inside);
+                    if let Some(t) = self.lib_thumb(&ctx, i) {
+                        ui.painter().image(t.id(), rect.shrink(4.0), Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+                    }
+                    let label = self.lib.as_ref().map(|l| l.entries[i].label.clone()).unwrap_or_default();
+                    let resp = resp.on_hover_text(format!("{label}\nClique para pôr no meio da tela, ou arraste até o lugar."));
+                    if resp.drag_started() {
+                        self.lib_drag = Some(i);
+                    }
+                    if resp.clicked() {
+                        add = Some(i);
+                    }
+                }
+            });
+        });
+        if let Some(i) = add {
+            let at = self.canvas_rect.map(|r| self.s2w(r, r.center())).unwrap_or(p(0.0, 0.0));
+            self.add_from_library(i, at);
+        }
+        ui.separator();
+        ui.horizontal(|ui| {
+            if ui.button("Abrir a pasta").on_hover_text("Seus próprios SVGs: coloque-os nesta pasta (subpastas viram categorias) e clique em Atualizar").clicked() {
+                if let Some(d) = shapelib::user_dir() {
+                    match std::fs::create_dir_all(&d) {
+                        Ok(()) => match std::process::Command::new("xdg-open").arg(&d).spawn() {
+                            Ok(_) => self.status = format!("Pasta das suas formas: {}", d.display()),
+                            Err(_) => self.status = format!("Coloque seus SVGs em {}", d.display()),
+                        },
+                        Err(e) => self.status = format!("Não deu para criar {}: {e}", d.display()),
+                    }
+                }
+            }
+            if ui.button("Atualizar").on_hover_text("Lê de novo a pasta das suas formas").clicked() {
+                self.reload_library();
+                let n = self.lib.as_ref().map_or(0, |l| l.entries.iter().filter(|e| e.file.is_some()).count());
+                self.status = format!("Biblioteca atualizada: {n} forma(s) suas");
+            }
+        });
+        if let Some(lib) = &self.lib {
+            let mine = lib.entries.iter().filter(|e| e.file.is_some()).count();
+            let mut txt = format!("{} formas · {} suas", lib.entries.len(), mine);
+            if !lib.problems.is_empty() {
+                txt.push_str(&format!(" · {} com problema", lib.problems.len()));
+            }
+            let r = ui.label(RichText::new(txt).small().weak());
+            if !lib.problems.is_empty() {
+                r.on_hover_text(lib.problems.join("\n"));
+            }
+        }
+    }
+
+    /// While a library shape is dragged: its outline under the pointer on the
+    /// canvas, and on release over the canvas, the shape itself.
+    fn library_drop(&mut self, ctx: &egui::Context, painter: &egui::Painter, rect: Rect) {
+        let Some(i) = self.lib_drag else { return };
+        let pos = ctx.pointer_latest_pos();
+        let over = pos.filter(|q| rect.contains(*q));
+        ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+        if let (Some(q), Some(e)) = (over, self.lib.as_ref().and_then(|l| l.entries.get(i))) {
+            let at = self.s2w(rect, q);
+            for it in e.place(at, self.lib_size, None) {
+                if let Body::Shape(sh) = &it.body {
+                    for sp in &sh.paths {
+                        let mut pts: Vec<Pos2> = sp.flatten().into_iter().map(|w| self.w2s(rect, w)).collect();
+                        if sp.closed && !pts.is_empty() {
+                            pts.push(pts[0]);
+                        }
+                        painter.add(egui::Shape::dashed_line(&pts, Stroke::new(1.5, Color32::from_rgb(240, 130, 20)), 5.0, 3.0));
+                    }
+                }
+            }
+        } else if let (Some(q), Some(t)) = (pos, self.lib_thumbs.get(&i)) {
+            // a little picture follows the pointer until it reaches the canvas
+            let r = Rect::from_center_size(q + egui::vec2(18.0, 18.0), egui::vec2(36.0, 36.0));
+            ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("lib_ghost"))).image(t.id(), r, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::from_white_alpha(200));
+        }
+        if ctx.input(|x| x.pointer.any_released() || !x.pointer.any_down()) {
+            self.lib_drag = None;
+            if let Some(q) = over {
+                let at = self.s2w(rect, q);
+                self.add_from_library(i, at);
+            }
+        }
+    }
+
+    fn sewing_order(&mut self, ui: &mut egui::Ui) {
+        let row_sel = self.theme().row_sel;
+        egui::Panel::left("order").resizable(true).default_size(184.0).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut self.left_tab, LeftTab::Order, RichText::new("Ordem de costura").strong()).on_hover_text("Os objetos na ordem em que são bordados");
+                ui.selectable_value(&mut self.left_tab, LeftTab::Shapes, RichText::new("Formas").strong()).on_hover_text("Biblioteca de formas prontas: clique ou arraste para a tela");
+            });
+            if self.left_tab == LeftTab::Shapes {
+                self.shapes_panel(ui);
+                return;
+            }
+            ui.horizontal(|ui| {
+                if ui.small_button("⬆").on_hover_text("Costurar antes").clicked() {
+                    self.move_in_order(true);
+                }
+                if ui.small_button("⬇").on_hover_text("Costurar depois").clicked() {
+                    self.move_in_order(false);
+                }
+                if ui.small_button("🎨").on_hover_text("Otimizar ordem (agrupar cores)").clicked() {
+                    self.optimize_order();
+                }
+                if ui.small_button("🗑").on_hover_text("Excluir").clicked() {
+                    self.delete_selected();
+                }
+            });
+            ui.separator();
+            let mut clicked: Option<(usize, bool)> = None;
+            let mut toggle: Option<usize> = None;
+            let mut lock_click: Option<usize> = None;
+            let add_mod = ui.input(|x| x.modifiers.command || x.modifiers.shift);
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                for (i, it) in self.items.iter().enumerate() {
+                    let selected = self.sel.contains(&i);
+                    egui::Frame::NONE
+                        .fill(if selected { row_sel } else { Color32::TRANSPARENT })
+                        .inner_margin(3)
+                        .corner_radius(3)
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(format!("{}", i + 1)).small());
+                                let (rect, resp) = ui.allocate_exact_size(egui::vec2(44.0, 44.0), Sense::click());
+                                draw_thumb(ui.painter(), rect, it);
+                                if resp.clicked() {
+                                    clicked = Some((i, add_mod));
+                                }
+                                ui.vertical(|ui| {
+                                    let name: String = it.name.chars().take(18).collect();
+                                    if ui.selectable_label(selected, RichText::new(name).size(12.0)).clicked() {
+                                        clicked = Some((i, add_mod));
+                                    }
+                                    ui.horizontal(|ui| {
+                                        let eye = if it.visible { "👁" } else { "—" };
+                                        if ui.small_button(eye).on_hover_text("Mostrar/ocultar").clicked() {
+                                            toggle = Some(i);
+                                        }
+                                        let lock = if it.locked { "🔒" } else { "🔓" };
+                                        let tip = if it.locked { "Travado: não pode ser escolhido nem movido. Clique para destravar" } else { "Clique para travar (não poderá ser escolhido nem movido)" };
+                                        if ui.small_button(RichText::new(lock).weak()).on_hover_text(tip).clicked() {
+                                            lock_click = Some(i);
+                                        }
+                                        for c in it.colors().iter().take(5) {
+                                            let (r, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), Sense::hover());
+                                            ui.painter().rect_filled(r, 2.0, c32(*c));
+                                        }
+                                    });
+                                });
+                            });
+                        });
+                }
+            });
+            if let Some(i) = lock_click {
+                let on = !self.items[i].locked;
+                self.set_lock(vec![i], on);
+                clicked = None;
+            }
+            if let Some((i, _)) = clicked {
+                if self.items[i].locked {
+                    self.status = "Esse objeto está travado: clique no cadeado para destravar".into();
+                    clicked = None;
+                }
+            }
+            if let Some((i, add)) = clicked {
+                if add {
+                    if let Some(pos) = self.sel.iter().position(|x| *x == i) {
+                        self.sel.remove(pos);
+                    } else {
+                        self.sel.push(i);
+                    }
+                } else {
+                    self.sel = vec![i];
+                }
+                self.node_sel = None;
+                self.run_pick = 0;
+            }
+            if let Some(i) = toggle {
+                self.checkpoint();
+                self.items[i].visible = !self.items[i].visible;
+                self.changed();
+            }
+        });
+    }
+
+    fn side_pane(&mut self, ui: &mut egui::Ui) {
+        egui::Panel::right("side").resizable(true).default_size(280.0).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut self.side, Side::Color, "🎨 Cor");
+                ui.selectable_value(&mut self.side, Side::Sewing, "🖊 Costura");
+                ui.selectable_value(&mut self.side, Side::Text, "A Texto");
+            });
+            ui.separator();
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| match self.side {
+                Side::Color => self.color_pane(ui),
+                Side::Sewing => self.sewing_pane(ui),
+                Side::Text => self.text_pane(ui),
+            });
+        });
+    }
+
+    fn color_pane(&mut self, ui: &mut egui::Ui) {
+        let stitch_sel: Option<usize> = self.sel.iter().copied().find(|i| matches!(self.items.get(*i).map(|x| &x.body), Some(Body::Stitches(_))));
+        let shapes = self.selected_shapes();
+        let cur = if let Some(si) = stitch_sel {
+            let mut cur = 20;
+            if let Body::Stitches(runs) = &self.items[si].body {
+                ui.label("Cores do bordado (escolha uma para trocar):");
+                ui.horizontal_wrapped(|ui| {
+                    for (k, r) in runs.iter().enumerate() {
+                        let (rect, resp) = ui.allocate_exact_size(egui::vec2(22.0, 22.0), Sense::click());
+                        ui.painter().rect_filled(rect, 3.0, c32(r.color));
+                        if k == self.run_pick {
+                            ui.painter().rect_stroke(rect, 3.0, Stroke::new(2.0, SEL_BLUE), StrokeKind::Outside);
+                        }
+                        if resp.clicked() {
+                            self.run_pick = k;
+                        }
+                    }
+                });
+                cur = runs.get(self.run_pick).map(|r| r.color).unwrap_or(20);
+            }
+            cur
+        } else {
+            ui.horizontal(|ui| {
+                ui.radio_value(&mut self.target, Target::Line, "Linha");
+                ui.radio_value(&mut self.target, Target::Region, "Região");
+            });
+            let sew = shapes.first().and_then(|i| shape_sew(&self.items, *i)).unwrap_or_else(|| self.defaults.clone());
+            if self.target == Target::Line {
+                sew.line_color
+            } else {
+                sew.fill_color
+            }
+        };
+        ui.add_space(4.0);
+        ui.label("Tabela de linhas: PEC (64 cores)");
+        ui.horizontal(|ui| {
+            let (r, _) = ui.allocate_exact_size(egui::vec2(28.0, 36.0), Sense::hover());
+            ui.painter().rect_filled(r, 4.0, c32(cur));
+            ui.vertical(|ui| {
+                ui.label(RichText::new(format!("{:03}", cur)).strong());
+                ui.label(threads::name(cur));
+            });
+        });
+        ui.separator();
+        let mut pick: Option<u8> = None;
+        egui::Grid::new("palette").spacing(egui::vec2(4.0, 4.0)).show(ui, |ui| {
+            for i in 1..=64u8 {
+                let (rect, resp) = ui.allocate_exact_size(egui::vec2(24.0, 24.0), Sense::click());
+                ui.painter().rect_filled(rect, 2.0, c32(i));
+                let st = if i == cur { Stroke::new(2.5, SEL_BLUE) } else { Stroke::new(1.0, Color32::from_gray(150)) };
+                ui.painter().rect_stroke(rect, 2.0, st, StrokeKind::Inside);
+                if resp.on_hover_text(format!("{:03} {}", i, threads::name(i))).clicked() {
+                    pick = Some(i);
+                }
+                if i % 8 == 0 {
+                    ui.end_row();
+                }
+            }
+        });
+        if let Some(c) = pick {
+            if let Some(si) = stitch_sel {
+                self.checkpoint();
+                if let Body::Stitches(runs) = &mut self.items[si].body {
+                    if let Some(r) = runs.get_mut(self.run_pick) {
+                        r.color = c;
+                    }
+                }
+                self.items[si].touch();
+                self.changed();
+            } else {
+                let old = shapes.first().and_then(|i| shape_sew(&self.items, *i)).unwrap_or_else(|| self.defaults.clone());
+                let mut new = old.clone();
+                if self.target == Target::Line {
+                    new.line_color = c;
+                    if new.line == LineKind::None && !shapes.is_empty() {
+                        new.line = LineKind::Running;
+                    }
+                } else {
+                    new.fill_color = c;
+                }
+                self.apply_sewing(&old, &new, true);
+            }
+        }
+    }
+
+    fn sewing_pane(&mut self, ui: &mut egui::Ui) {
+        let shapes = self.selected_shapes();
+        if shapes.is_empty() {
+            if self.sel.is_empty() {
+                ui.label(RichText::new("Nada selecionado: estes valores valem para as próximas formas.").italics());
+            } else {
+                ui.label("Bordado importado: use a aba Cor para trocar cores, ou mova, gire e redimensione no desenho.");
+            }
+        } else {
+            ui.label(format!("{} forma(s) selecionada(s)", shapes.len()));
+        }
+        if shapes.is_empty() && !self.sel.is_empty() {
+            self.geometry_editor(ui);
+            return;
+        }
+        let old = shapes.first().and_then(|i| shape_sew(&self.items, *i)).unwrap_or_else(|| self.defaults.clone());
+        let mut s = old.clone();
+        let mut guide_kill: Option<(usize, usize)> = None;
+        self.guide_hover = None;
+        ui.add_space(4.0);
+        ui.label(RichText::new("Costura da linha").strong());
+        egui::ComboBox::from_id_salt("line_kind").selected_text(s.line.label()).width(220.0).show_ui(ui, |ui| {
+            for k in LineKind::ALL {
+                ui.selectable_value(&mut s.line, k, k.label());
+            }
+        });
+        egui::Grid::new("line_grid").num_columns(2).show(ui, |ui| match s.line {
+            LineKind::Running | LineKind::Triple => {
+                ui.label("Frequência (comprimento do ponto)");
+                ui.add(egui::DragValue::new(&mut s.run_pitch).range(0.5..=10.0).speed(0.05).suffix(" mm"));
+                ui.end_row();
+            }
+            LineKind::Satin => {
+                ui.label("Largura do zigue-zague");
+                ui.add(egui::DragValue::new(&mut s.satin_width).range(0.5..=12.0).speed(0.05).suffix(" mm"));
+                ui.end_row();
+                ui.label("Densidade");
+                ui.add(egui::DragValue::new(&mut s.satin_density).range(1.0..=10.0).speed(0.05).suffix(" linhas/mm"));
+                ui.end_row();
+            }
+            LineKind::None => {}
+        });
+        ui.separator();
+        ui.label(RichText::new("Costura da região").strong());
+        egui::ComboBox::from_id_salt("fill_kind").selected_text(s.fill.label()).width(220.0).show_ui(ui, |ui| {
+            for k in FillKind::ALL {
+                ui.selectable_value(&mut s.fill, k, k.label());
+            }
+        });
+        if s.fill != FillKind::None {
+            egui::Grid::new("fill_grid").num_columns(2).show(ui, |ui| {
+                ui.label("Densidade");
+                ui.add(egui::DragValue::new(&mut s.fill_density).range(1.0..=10.0).speed(0.05).suffix(" linhas/mm"));
+                ui.end_row();
+                if s.fill == FillKind::Tatami {
+                    ui.label("Frequência (comprimento do ponto)");
+                    ui.add(egui::DragValue::new(&mut s.fill_stitch_len).range(1.0..=10.0).speed(0.05).suffix(" mm"));
+                    ui.end_row();
+                }
+            });
+            ui.add_space(2.0);
+            ui.label("Direção da costura");
+            ui.horizontal(|ui| {
+                ui.radio_value(&mut s.dir_mode, DirMode::Auto, "Automática").on_hover_text("Os pontos acompanham as curvas de cada traço (letras, linhas, imagens de texto)");
+                ui.radio_value(&mut s.dir_mode, DirMode::Fixed, "Travada");
+                ui.radio_value(&mut s.dir_mode, DirMode::Manual, "Manual").on_hover_text("Desenhe linhas de orientação atravessando o objeto; os pontos seguem cada linha e mudam suavemente entre elas");
+            });
+            if s.dir_mode == DirMode::Manual {
+                let n_guides: usize = shapes.iter().map(|&i| if let Body::Shape(sh) = &self.items[i].body { sh.guides.len() } else { 0 }).sum();
+                ui.label(RichText::new(format!("{n_guides} linha(s) de orientação. Cada linha deve atravessar o objeto de uma borda à outra.")).small());
+                ui.horizontal(|ui| {
+                    if ui.selectable_label(self.tool == Tool::Guide, "↗ Desenhar linhas").on_hover_text("Arraste atravessando o objeto. Shift: ângulos de 15 em 15°. Botão direito sobre uma linha: apaga").clicked() {
+                        self.tool = Tool::Guide;
+                    }
+                    if ui.add_enabled(n_guides > 0, egui::Button::new("🗑 Apagar linhas")).clicked() {
+                        self.clear_guides();
+                    }
+                });
+                if n_guides == 0 {
+                    ui.label(RichText::new("Sem linhas, a costura usa o ângulo travado.").small());
+                }
+                // one row per line: hover highlights it, click picks it, 🗑 deletes only it
+                let mut rows: Vec<(usize, usize, f64)> = Vec::new();
+                for &i in &shapes {
+                    if let Body::Shape(sh) = &self.items[i].body {
+                        rows.extend(sh.guides.iter().enumerate().map(|(k, g)| (i, k, crate::guided::guide_angle(g))));
+                    }
+                }
+                let mut kill = None;
+                let many = shapes.len() > 1;
+                for (i, k, ang) in rows {
+                    ui.horizontal(|ui| {
+                        let name = if many { format!("{} · linha {} — {ang:.0}°", self.items[i].name, k + 1) } else { format!("Linha {} — {ang:.0}°", k + 1) };
+                        let r = ui.selectable_label(self.guide_sel == Some((i, k)), name);
+                        if r.hovered() {
+                            self.guide_hover = Some((i, k));
+                        }
+                        if r.clicked() {
+                            self.guide_sel = Some((i, k));
+                            self.tool = Tool::Guide;
+                        }
+                        let b = ui.small_button("🗑").on_hover_text("Apagar só esta linha");
+                        if b.hovered() {
+                            self.guide_hover = Some((i, k));
+                        }
+                        if b.clicked() {
+                            kill = Some((i, k));
+                        }
+                    });
+                }
+                if let Some((i, k)) = kill {
+                    guide_kill = Some((i, k));
+                }
+            }
+            if s.dir_mode == DirMode::Fixed {
+                ui.horizontal(|ui| {
+                    ui.add(egui::DragValue::new(&mut s.fill_angle).range(0.0..=179.0).speed(1.0).suffix("°"));
+                    for a in [0.0, 45.0, 90.0, 135.0] {
+                        if ui.selectable_label((s.fill_angle - a).abs() < 0.01, format!("{a:.0}°")).clicked() {
+                            s.fill_angle = a;
+                        }
+                    }
+                });
+            } else if shapes.len() == 1 {
+                if let Some(Body::Shape(sh)) = self.items.get(shapes[0]).map(|i| &i.body) {
+                    let closed: Vec<Vec<P>> = sh.flat().into_iter().filter(|(v, c)| *c && v.len() >= 3).map(|(v, _)| v).collect();
+                    let a = stitch::region_angle(&s, &closed);
+                    ui.label(RichText::new(format!("Os pontos seguem as curvas de cada traço. Formas largas e arredondadas usam um ângulo só ({a:.0}°).")).small());
+                }
+            }
+        }
+        ui.separator();
+        ui.label(RichText::new("Avançado").strong());
+        ui.checkbox(&mut s.underlay, "Costura de base");
+        ui.checkbox(&mut s.skip_under, "Furo: não bordar embaixo de outros")
+            .on_hover_text("Ao costurar, este preenchimento pula as áreas cobertas pelos objetos fechados bordados depois dele (deixa 1 mm de sobra). O desenho da forma não muda.");
+        egui::Grid::new("adv_grid").num_columns(2).show(ui, |ui| {
+            ui.label("Compensação de puxada");
+            ui.add(egui::DragValue::new(&mut s.pull_comp).range(0.0..=2.0).speed(0.01).suffix(" mm"));
+            ui.end_row();
+        });
+        // one undo step per burst of edits (a drag on a value counts as one)
+        let pointer_down = ui.input(|i| i.pointer.any_down());
+        if !same_sew(&old, &s) {
+            let step = !self.attr_edit;
+            self.apply_sewing(&old, &s, step);
+            self.attr_edit = pointer_down;
+        } else if !pointer_down {
+            self.attr_edit = false;
+        }
+        if let Some((i, k)) = guide_kill {
+            self.delete_guide(i, k);
+        }
+        if !self.sel.is_empty() {
+            ui.separator();
+            self.measures_editor(ui);
+            self.geometry_editor(ui);
+        }
+    }
+
+    /// The measures of one selected rectangle or arc, editable after drawing.
+    fn measures_editor(&mut self, ui: &mut egui::Ui) {
+        let [i] = self.sel[..] else { return };
+        let Some(Body::Shape(sh)) = self.items.get(i).map(|x| &x.body) else { return };
+        let Some(old) = sh.live_param() else { return };
+        let mut prm = old;
+        ui.label(RichText::new("Medidas da forma").strong());
+        let max_r = prm.max_radius();
+        match &mut prm.prim {
+            Prim::RoundRect { r, .. } => {
+                ui.horizontal(|ui| {
+                    ui.label("Raio dos cantos");
+                    ui.add(egui::DragValue::new(r).range(0.0..=max_r).speed(0.1).suffix(" mm")).on_hover_text("0 = cantos retos; o maior valor deixa os lados curtos redondos");
+                });
+            }
+            Prim::Arc { start, end, kind, .. } => {
+                ui.horizontal(|ui| {
+                    egui::ComboBox::from_id_salt("arc_kind_edit").selected_text(kind.label()).width(80.0).show_ui(ui, |ui| {
+                        for k in ArcKind::ALL {
+                            ui.selectable_value(kind, k, k.label());
+                        }
+                    });
+                    ui.add(egui::DragValue::new(start).range(-360.0..=360.0).speed(1.0).suffix("°")).on_hover_text("Ângulo inicial");
+                    ui.label("a");
+                    ui.add(egui::DragValue::new(end).range(-360.0..=360.0).speed(1.0).suffix("°")).on_hover_text("Ângulo final");
+                });
+            }
+        }
+        ui.label(RichText::new("Editar os pontos à mão transforma a forma num contorno comum.").small().weak());
+        if prm.prim != old.prim {
+            let pointer_down = ui.input(|x| x.pointer.any_down());
+            if !self.attr_edit {
+                self.checkpoint();
+            }
+            self.attr_edit = pointer_down;
+            if let Some(Body::Shape(sh)) = self.items.get_mut(i).map(|x| &mut x.body) {
+                sh.set_param(prm);
+            }
+            self.items[i].touch();
+            self.changed();
+        }
+        ui.separator();
+    }
+
+    fn geometry_editor(&mut self, ui: &mut egui::Ui) {
+        let b = self.sel_bbox();
+        if !b.is_valid() {
+            return;
+        }
+        ui.label(RichText::new("Tamanho e posição").strong());
+        let (mut w, mut h, mut cx, mut cy) = (b.w(), b.h(), b.center().x, b.center().y);
+        let mut ch = false;
+        egui::Grid::new("geo").num_columns(4).show(ui, |ui| {
+            ui.label("L");
+            ch |= ui.add(egui::DragValue::new(&mut w).range(1.0..=1000.0).speed(0.2).suffix(" mm")).changed();
+            ui.label("A");
+            ch |= ui.add(egui::DragValue::new(&mut h).range(1.0..=1000.0).speed(0.2).suffix(" mm")).changed();
+            ui.end_row();
+            ui.label("X");
+            ch |= ui.add(egui::DragValue::new(&mut cx).speed(0.2).suffix(" mm")).changed();
+            ui.label("Y");
+            ch |= ui.add(egui::DragValue::new(&mut cy).speed(0.2).suffix(" mm")).changed();
+            ui.end_row();
+        });
+        // keep the proportions: the value that changed sets the other
+        if ch && self.keep_ratio && b.w() > 0.01 && b.h() > 0.01 {
+            if (w - b.w()).abs() > 1e-9 {
+                h = b.h() * w / b.w();
+            } else if (h - b.h()).abs() > 1e-9 {
+                w = b.w() * h / b.h();
+            }
+        }
+        let mut scale_now = false;
+        let mut rotate_now = false;
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut self.keep_ratio, "Manter proporção").on_hover_text("Mudar a largura muda a altura na mesma medida (e vice-versa)");
+        });
+        ui.horizontal(|ui| {
+            ui.label("Tamanho");
+            ui.add(egui::DragValue::new(&mut self.scale_pct).range(1.0..=1000.0).speed(0.5).suffix(" %")).on_hover_text("100% = como está. Ex.: 50% deixa pela metade");
+            if ui.button("Aplicar").on_hover_text("Muda o tamanho da seleção nessa porcentagem, a partir do centro").clicked() {
+                scale_now = true;
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label("Girar");
+            ui.add(egui::DragValue::new(&mut self.rot_deg).range(-360.0..=360.0).speed(1.0).suffix(" °")).on_hover_text("Positivo gira no sentido do relógio");
+            if ui.button("Aplicar").on_hover_text("Gira a seleção esse ângulo em volta do centro").clicked() {
+                rotate_now = true;
+            }
+        });
+        if scale_now && (self.scale_pct - 100.0).abs() > 1e-9 {
+            let k = self.scale_pct / 100.0;
+            self.transform_selected(Affine::scale_about(b.center(), k, k));
+            self.status = format!("Tamanho em {:.0}%", self.scale_pct);
+        }
+        if rotate_now && self.rot_deg.abs() > 1e-9 {
+            self.transform_selected(Affine::rotate_about(b.center(), self.rot_deg.to_radians()));
+            self.status = format!("Girado {:.1}°", self.rot_deg);
+        }
+        if ch {
+            let c = b.center();
+            let t1 = Affine::scale_about(c, w / b.w().max(0.01), h / b.h().max(0.01));
+            let t2 = Affine::translate(cx - c.x, cy - c.y);
+            self.checkpoint();
+            for &i in &self.sel {
+                if let Some(it) = self.items.get_mut(i) {
+                    it.transform(&t1);
+                    it.transform(&t2);
+                }
+            }
+            self.changed();
+        }
+    }
+
+    fn text_pane(&mut self, ui: &mut egui::Ui) {
+        ui.label("Texto (Enter = nova linha):");
+        ui.add(egui::TextEdit::multiline(&mut self.text).desired_rows(3).desired_width(f32::INFINITY));
+        ui.add_space(4.0);
+        if self.fonts.is_empty() {
+            ui.colored_label(Color32::RED, "Nenhuma fonte TTF/OTF encontrada no sistema.");
+        } else {
+            let cur = self.fonts.get(self.font_idx).and_then(|p| p.file_stem()).map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+            egui::ComboBox::from_id_salt("font").selected_text(cur).width(230.0).show_ui(ui, |ui| {
+                for (i, f) in self.fonts.iter().enumerate() {
+                    let n = f.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+                    ui.selectable_value(&mut self.font_idx, i, n);
+                }
+            });
+        }
+        egui::Grid::new("txt").num_columns(2).show(ui, |ui| {
+            ui.label("Altura das letras");
+            ui.add(egui::DragValue::new(&mut self.text_size).range(3.0..=150.0).speed(0.1).suffix(" mm"));
+            ui.end_row();
+            ui.label("Espaçamento");
+            ui.add(egui::DragValue::new(&mut self.text_spacing).range(-5.0..=30.0).speed(0.05).suffix(" mm"));
+            ui.end_row();
+        });
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            if ui.button("Inserir no centro").clicked() {
+                self.place_text(p(0.0, 0.0));
+            }
+            if ui.button("Clicar no desenho…").clicked() {
+                self.tool = Tool::Text;
+            }
+        });
+        ui.label(RichText::new("O texto vira uma forma editável com preenchimento cetim; troque a costura na aba Costura.").small());
+    }
+
+    fn place_text(&mut self, at: P) {
+        let Some(font) = self.fonts.get(self.font_idx).cloned() else {
+            self.status = "Nenhuma fonte disponível".into();
+            return;
+        };
+        match text::text_shapes(&font, &self.text, self.text_size, self.text_spacing, at) {
+            Ok(letters) => {
+                self.checkpoint();
+                let start = self.items.len();
+                for (name, mut shape) in letters {
+                    shape.sew.fill_color = self.defaults.fill_color;
+                    shape.sew.line_color = self.defaults.line_color;
+                    self.items.push(Item::shape(name, shape));
+                }
+                self.sel = (start..self.items.len()).collect();
+                self.changed();
+                self.status = format!("{} letras criadas: clique numa letra para editá-la sozinha", self.items.len() - start);
+            }
+            Err(e) => self.status = format!("Texto: {e}"),
+        }
+    }
+
+    fn dialogs(&mut self, ctx: &egui::Context) {
+        if let Some(path) = self.files.ui(ctx) {
+            match self.files.purpose {
+                Purpose::Import | Purpose::OpenProject => self.open_path(path),
+                Purpose::TemplateImage => match image::open(&path) {
+                    Ok(img) => {
+                        let rgba = img.to_rgba8();
+                        let aspect = rgba.height() as f64 / rgba.width().max(1) as f64;
+                        let tex = self.make_texture(&rgba, "template");
+                        let width_mm = (self.hoop.w * 0.9).min(self.hoop.h * 0.9 / aspect.max(0.01));
+                        self.template = Some(Template { tex, aspect, center: p(0.0, 0.0), width_mm, opacity: 0.5, visible: true });
+                        self.status = "Modelo de fundo aberto: desenhe por cima com as ferramentas".into();
+                    }
+                    Err(e) => self.status = format!("Erro na imagem: {e}"),
+                },
+                purpose => self.save_to(purpose, path),
+            }
+        }
+
+        let (mut close_trace, mut do_trace, mut as_template) = (false, false, false);
+        if let Some(t) = &mut self.trace_dlg {
+            egui::Window::new("Imagem para pontos de bordado").collapsible(false).resizable(false).show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    let size = t.tex.resolution_vec2();
+                    let s = (260.0 / size.x).min(220.0 / size.y);
+                    ui.add(egui::Image::new(&t.tex).fit_to_exact_size(size * s));
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new(&t.name).strong());
+                        ui.label(format!("{} × {} px", t.img.width(), t.img.height()));
+                        ui.add(egui::Slider::new(&mut t.opts.colors, 1..=12).text("Número de cores"));
+                        ui.add(egui::Slider::new(&mut t.opts.width_mm, 10.0..=400.0).text("Largura (mm)"));
+                        ui.add(egui::Slider::new(&mut t.opts.min_area_mm2, 0.5..=50.0).logarithmic(true).text("Detalhe mínimo (mm²)"));
+                        ui.checkbox(&mut t.opts.remove_bg, "Ignorar o fundo");
+                        ui.checkbox(&mut t.opts.smooth, "Suavizar contornos");
+                        ui.checkbox(&mut t.opts.outline, "Contorno em ponto corrido");
+                        egui::ComboBox::from_id_salt("trace_fill").selected_text(t.opts.fill.label()).show_ui(ui, |ui| {
+                            for k in [FillKind::Tatami, FillKind::Satin] {
+                                ui.selectable_value(&mut t.opts.fill, k, k.label());
+                            }
+                        });
+                    });
+                });
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button(RichText::new("✨ Converter em pontos").strong()).clicked() {
+                        do_trace = true;
+                    }
+                    if ui.button("🖼 Usar como modelo de fundo").clicked() {
+                        as_template = true;
+                    }
+                    if ui.button("Cancelar").clicked() {
+                        close_trace = true;
+                    }
+                });
+            });
+        }
+        if do_trace {
+            if let Some(t) = self.trace_dlg.take() {
+                let items = trace::trace(&t.img, &t.opts);
+                if items.is_empty() {
+                    self.status = "Nada para converter (tente mais cores ou desmarque 'Ignorar o fundo')".into();
+                } else {
+                    self.status = format!("Imagem convertida: {} regiões de cor", items.len());
+                    self.add_items(items, false);
+                }
+            }
+        } else if as_template {
+            if let Some(t) = self.trace_dlg.take() {
+                let aspect = t.img.height() as f64 / t.img.width().max(1) as f64;
+                self.template = Some(Template { tex: t.tex, aspect, center: p(0.0, 0.0), width_mm: t.opts.width_mm, opacity: 0.5, visible: true });
+            }
+        } else if close_trace {
+            self.trace_dlg = None;
+        }
+
+        if self.design_dlg {
+            let mut open = true;
+            egui::Window::new("Configurações do desenho").open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
+                ui.label("Tamanho do bastidor (página):");
+                self.hoop_combo(ui);
+                ui.horizontal(|ui| {
+                    ui.label("Personalizado:");
+                    let (mut w, mut h) = (self.hoop.w, self.hoop.h);
+                    let a = ui.add(egui::DragValue::new(&mut w).range(30.0..=500.0).suffix(" mm")).changed();
+                    ui.label("×");
+                    let b = ui.add(egui::DragValue::new(&mut h).range(30.0..=500.0).suffix(" mm")).changed();
+                    if a || b {
+                        self.hoop = Hoop { w, h };
+                    }
+                });
+                ui.label("Nome do bordado (gravado no PES):");
+                ui.text_edit_singleline(&mut self.doc_name);
+            });
+            self.design_dlg = open;
+        }
+    }
+
+    // ------------------------------------------------------------ canvas
+
+    fn canvas(&mut self, ui: &mut egui::Ui) {
+        let (rect, resp) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
+        if self.fit_pending && rect.width() > 200.0 && rect.height() > 200.0 {
+            self.rebuild();
+            self.fit(rect);
+            self.fit_pending = false;
+        }
+        // the window may still be settling its size during the first frames
+        if self.fit_frames < 10 {
+            self.fit_frames += 1;
+            self.fit_pending = true;
+        }
+        let ctx = ui.ctx().clone();
+        let hover = resp.hover_pos();
+        self.cursor_mm = hover.map(|h| self.s2w(rect, h));
+
+        if let Some(h) = hover {
+            let (scroll, zd) = ctx.input(|i| (i.smooth_scroll_delta.y, i.zoom_delta()));
+            let mut f = zd;
+            if scroll.abs() > 0.0 {
+                f *= (scroll * 0.0025).exp();
+            }
+            if (f - 1.0).abs() > 1e-4 {
+                let w = self.s2w(rect, h);
+                self.zoom = (self.zoom * f).clamp(0.2, 120.0);
+                let s = self.w2s(rect, w);
+                self.pan += h - s;
+            }
+        }
+        let middle = ctx.input(|i| i.pointer.middle_down());
+        if (middle && resp.hovered()) || (self.tool == Tool::Pan && resp.dragged()) {
+            self.pan += ctx.input(|i| i.pointer.delta());
+        }
+        if self.tool != Tool::Pan && !middle {
+            self.canvas_input(&ctx, rect, &resp);
+        }
+        let painter = ui.painter_at(rect);
+        self.draw(&painter, rect);
+        self.canvas_rect = Some(rect);
+        self.library_drop(&ctx, &painter, rect);
+
+        // right button: pop-up menu of object commands
+        let skip_menu = self.ctx_suppress;
+        if self.ctx_suppress && !ctx.input(|i| i.pointer.any_down() || i.pointer.any_released()) {
+            self.ctx_suppress = false;
+        }
+        if resp.secondary_clicked() && !skip_menu {
+            if let Some(s) = resp.interact_pointer_pos().or(hover) {
+                let q = self.s2w(rect, s);
+                self.menu_at = Some(q);
+                match self.tool {
+                    // right-click takes back the last point while drawing
+                    Tool::Pen => {
+                        self.pen.pop();
+                    }
+                    // right-click on an orientation line deletes it
+                    Tool::Guide => {
+                        if !self.remove_guide_near(rect, s) {
+                            self.status = "Botão direito sobre uma linha de orientação para apagá-la".into();
+                        }
+                    }
+                    Tool::Nodes => {
+                        if let Some((it, si, ni, _)) = self.hit_node(rect, s) {
+                            self.node_sel = Some((it, si, ni));
+                        } else if let Some(i) = self.hit_item(q) {
+                            if !self.sel.contains(&i) {
+                                self.sel = vec![i];
+                                self.node_sel = None;
+                            }
+                        }
+                    }
+                    _ => {
+                        // right-clicking an object selects it (and its group) first
+                        match self.hit_item(q) {
+                            Some(i) if !self.sel.contains(&i) => self.sel = self.members(i),
+                            Some(_) => {}
+                            None => {
+                                let b = self.sel_bbox();
+                                let inside = b.is_valid() && q.x >= b.min.x && q.x <= b.max.x && q.y >= b.min.y && q.y <= b.max.y;
+                                if !inside {
+                                    self.sel.clear();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !skip_menu && self.tool != Tool::Pen && self.tool != Tool::Guide {
+            resp.context_menu(|ui| self.context_menu(ui));
+        }
+    }
+
+    fn context_menu(&mut self, ui: &mut egui::Ui) {
+        ui.set_min_width(220.0);
+        let has = !self.sel.is_empty();
+        let many = self.sel_units().len() >= 2;
+        let shapes = !self.selected_shapes().is_empty();
+        let multi_color = self.sel.iter().any(|&i| matches!(self.items.get(i).map(|x| &x.body), Some(Body::Stitches(r)) if r.len() > 1));
+        let grouped = self.sel.iter().any(|&i| self.items.get(i).map_or(false, |x| x.group.is_some()));
+        let cmd = |ui: &mut egui::Ui, on: bool, label: &str, keys: &str| -> bool {
+            let b = egui::Button::new(label).shortcut_text(keys);
+            let r = ui.add_enabled(on, b);
+            if r.clicked() {
+                ui.close();
+                true
+            } else {
+                false
+            }
+        };
+        if self.tool == Tool::Nodes && self.node_sel.is_some() {
+            if cmd(ui, true, "Excluir ponto", "Del") {
+                self.delete_node();
+            }
+            ui.separator();
+        }
+        if cmd(ui, has, "✂ Recortar", "Ctrl+X") {
+            self.copy();
+            self.delete_selected();
+        }
+        if cmd(ui, has, "🗐 Copiar", "Ctrl+C") {
+            self.copy();
+        }
+        if cmd(ui, has, "📑 Duplicar", "Ctrl+D") {
+            self.duplicate();
+        }
+        if cmd(ui, !self.clipboard.is_empty(), "📋 Colar aqui", "Ctrl+V") {
+            let at = self.menu_at;
+            self.paste(at);
+        }
+        let attr_src = self.clipboard.iter().any(|it| matches!(it.body, Body::Shape(_)));
+        if cmd(ui, attr_src && shapes, "🖌 Colar atributos", "") {
+            self.paste_attributes();
+        }
+        if cmd(ui, has, "🗑 Excluir", "Del") {
+            self.delete_selected();
+        }
+        ui.separator();
+        ui.add_enabled_ui(has, |ui| {
+            ui.menu_button("↔ Espelhar", |ui| {
+                if ui.button("Horizontal").clicked() {
+                    let c = self.sel_bbox().center();
+                    self.transform_selected(Affine::scale_about(c, -1.0, 1.0));
+                    ui.close();
+                }
+                if ui.button("Vertical").clicked() {
+                    let c = self.sel_bbox().center();
+                    self.transform_selected(Affine::scale_about(c, 1.0, -1.0));
+                    ui.close();
+                }
+            });
+            ui.menu_button("↻ Girar", |ui| {
+                for (label, deg) in [("90° à direita", 90.0f64), ("90° à esquerda", -90.0), ("180°", 180.0), ("45° à direita", 45.0), ("45° à esquerda", -45.0)] {
+                    if ui.button(label).clicked() {
+                        let c = self.sel_bbox().center();
+                        self.transform_selected(Affine::rotate_about(c, deg.to_radians()));
+                        ui.close();
+                    }
+                }
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.add(egui::DragValue::new(&mut self.rot_deg).range(-360.0..=360.0).speed(1.0).suffix(" °")).on_hover_text("Ângulo digitado; positivo gira no sentido do relógio");
+                    if ui.button("Girar").clicked() && self.rot_deg.abs() > 1e-9 {
+                        let c = self.sel_bbox().center();
+                        self.transform_selected(Affine::rotate_about(c, self.rot_deg.to_radians()));
+                        self.status = format!("Girado {:.1}°", self.rot_deg);
+                        ui.close();
+                    }
+                });
+            });
+        });
+        ui.add_enabled_ui(has, |ui| {
+            ui.menu_button("▦ Organizar", |ui| {
+                if ui.button("⬤ Unir").clicked() {
+                    self.weld_sel();
+                    ui.close();
+                }
+                if ui.button("◐ Interseção").clicked() {
+                    self.intersect_sel();
+                    ui.close();
+                }
+                if ui.button("✂ Remover sobreposição").clicked() {
+                    self.remove_overlap_sel();
+                    ui.close();
+                }
+                if ui.button("◌ Região → linha").clicked() {
+                    self.region_to_line_sel();
+                    ui.close();
+                }
+                if ui.button("☰ Linhas paralelas…").clicked() {
+                    self.open_arrange(ArrKind::Offset);
+                    ui.close();
+                }
+                ui.separator();
+                for k in [ArrKind::Mirror, ArrKind::Line, ArrKind::Grid, ArrKind::Circle, ArrKind::Floral] {
+                    if ui.button(format!("{}…", k.title())).clicked() {
+                        self.open_arrange(k);
+                        ui.close();
+                    }
+                }
+            });
+        });
+        if cmd(ui, has, "🔒 Travar", "") {
+            let s = self.sel.clone();
+            self.set_lock(s, true);
+        }
+        if cmd(ui, has, "🎯 Centralizar no bastidor", "") {
+            let c = self.sel_bbox().center();
+            self.transform_selected(Affine::translate(-c.x, -c.y));
+        }
+        ui.add_enabled_ui(many, |ui| {
+            ui.menu_button("⫼ Alinhar", |ui| {
+                for (label, how) in [("Esquerda", 0u8), ("Centro", 1), ("Direita", 2), ("Topo", 3), ("Meio", 4), ("Base", 5)] {
+                    if ui.button(label).clicked() {
+                        self.align(how);
+                        ui.close();
+                    }
+                }
+            });
+        });
+        ui.separator();
+        if cmd(ui, self.sel.len() >= 2, "▣ Agrupar", "Ctrl+G") {
+            self.group_selected();
+        }
+        if cmd(ui, grouped || multi_color, "⬚ Desagrupar", "Ctrl+Shift+G") {
+            self.ungroup_selected();
+        }
+        if cmd(ui, multi_color, "🎨 Dividir pontos por cor", "") {
+            self.divide_by_color();
+        }
+        if cmd(ui, shapes, "✂ Separar objetos", "") {
+            self.break_apart();
+        }
+        if cmd(ui, self.selected_shapes().len() >= 2, "🔗 Juntar objetos", "") {
+            self.combine();
+        }
+        if cmd(ui, shapes, "Converter em pontos", "") {
+            self.convert_to_stitches();
+        }
+        ui.separator();
+        ui.add_enabled_ui(has, |ui| {
+            ui.menu_button("☰ Ordem de costura", |ui| {
+                for (label, how) in [("Costurar primeiro", 0u8), ("Costurar antes", 1), ("Costurar depois", 2), ("Costurar por último", 3)] {
+                    if ui.button(label).clicked() {
+                        self.order_move(how);
+                        ui.close();
+                    }
+                }
+            });
+        });
+        if cmd(ui, shapes, "🖊 Atributos de costura…", "") {
+            self.side = Side::Sewing;
+        }
+        if cmd(ui, !self.items.is_empty(), "Selecionar tudo", "Ctrl+A") {
+            self.sel = (0..self.items.len()).collect();
+        }
+    }
+
+    fn select_click(&mut self, q: P, add: bool) {
+        match self.hit_item(q) {
+            Some(i) => {
+                let m = self.members(i);
+                if add {
+                    if self.sel.contains(&i) {
+                        self.sel.retain(|x| !m.contains(x));
+                    } else {
+                        self.sel.extend(m);
+                    }
+                } else {
+                    self.sel = m;
+                }
+            }
+            None => {
+                if !add {
+                    self.sel.clear();
+                }
+            }
+        }
+        self.run_pick = 0;
+    }
+
+    fn canvas_input(&mut self, ctx: &egui::Context, rect: Rect, resp: &egui::Response) {
+        let mods = ctx.input(|i| i.modifiers);
+        let add = mods.shift || mods.command;
+        let press = ctx.input(|i| i.pointer.press_origin());
+        let cur_s = resp.interact_pointer_pos().or(resp.hover_pos());
+        let cur = cur_s.map(|s| self.s2w(rect, s));
+
+        match self.tool {
+            Tool::Select => {
+                if resp.double_clicked() {
+                    if let Some(i) = cur.and_then(|q| self.hit_item(q)) {
+                        self.sel = vec![i];
+                        if matches!(self.items[i].body, Body::Shape(_)) {
+                            self.tool = Tool::Nodes;
+                        }
+                    }
+                } else if resp.drag_started_by(egui::PointerButton::Primary) {
+                    if let Some(ps) = press {
+                        self.start_select_drag(rect, ps, mods);
+                    }
+                } else if resp.clicked() {
+                    if let Some(q) = cur {
+                        self.select_click(q, add);
+                    }
+                }
+            }
+            Tool::Nodes => {
+                if resp.double_clicked() {
+                    if let Some(q) = cur {
+                        if !self.insert_node_at(q) {
+                            if let Some(i) = self.hit_item(q) {
+                                self.sel = vec![i];
+                            }
+                        }
+                    }
+                } else if resp.drag_started_by(egui::PointerButton::Primary) {
+                    if let Some(ps) = press {
+                        match self.hit_node(rect, ps) {
+                            // dragging one of several picked points moves them all
+                            Some((it, si, ni, 0)) if self.nodes_sel.len() > 1 && self.nodes_sel.contains(&(it, si, ni)) => {
+                                let orig: Vec<((usize, usize, usize), Node)> = self
+                                    .nodes_sel
+                                    .iter()
+                                    .filter_map(|&(a, b, c)| match self.items.get(a).map(|x| &x.body) {
+                                        Some(Body::Shape(sh)) => sh.paths.get(b).and_then(|s| s.nodes.get(c)).map(|n| ((a, b, c), *n)),
+                                        _ => None,
+                                    })
+                                    .collect();
+                                self.checkpoint();
+                                self.node_sel = Some((it, si, ni));
+                                self.drag = Drag::Nodes { start: self.s2w(rect, ps), orig };
+                            }
+                            Some((it, si, ni, part)) => {
+                                self.checkpoint();
+                                self.node_sel = Some((it, si, ni));
+                                self.nodes_sel = vec![(it, si, ni)];
+                                self.drag = Drag::Node { item: it, sub: si, node: ni, part };
+                            }
+                            None => {
+                                let pw = self.s2w(rect, ps);
+                                self.drag = if self.lasso { Drag::Lasso { pts: vec![pw], nodes: true } } else { Drag::NodeBox { start: pw, cur: pw } };
+                            }
+                        }
+                    }
+                } else if resp.clicked() {
+                    if let Some(s) = cur_s {
+                        if let Some((it, si, ni, _)) = self.hit_node(rect, s) {
+                            let key = (it, si, ni);
+                            if add {
+                                if let Some(pos) = self.nodes_sel.iter().position(|x| *x == key) {
+                                    self.nodes_sel.remove(pos);
+                                } else {
+                                    if self.nodes_sel.is_empty() {
+                                        self.nodes_sel.extend(self.node_sel);
+                                    }
+                                    self.nodes_sel.push(key);
+                                }
+                            } else {
+                                self.nodes_sel = vec![key];
+                            }
+                            self.node_sel = Some(key);
+                        } else if let Some(i) = cur.and_then(|q| self.hit_item(q)) {
+                            if add {
+                                if !self.sel.contains(&i) {
+                                    self.sel.push(i);
+                                }
+                            } else {
+                                self.sel = vec![i];
+                                self.nodes_sel.clear();
+                            }
+                            self.node_sel = None;
+                        } else {
+                            self.node_sel = None;
+                            self.nodes_sel.clear();
+                        }
+                    }
+                }
+            }
+            Tool::Pencil => {
+                if resp.drag_started_by(egui::PointerButton::Primary) {
+                    if let Some(ps) = press {
+                        self.drag = Drag::Pencil { pts: vec![self.s2w(rect, ps)] };
+                    }
+                }
+            }
+            Tool::Rect | Tool::Ellipse | Tool::Arc => {
+                if resp.drag_started_by(egui::PointerButton::Primary) {
+                    if let Some(ps) = press {
+                        let q = self.snap_pt(self.s2w(rect, ps));
+                        self.drag = Drag::NewShape { start: q, cur: q };
+                    }
+                }
+            }
+            Tool::Pen => {
+                if resp.double_clicked() {
+                    self.finish_pen(false);
+                } else if resp.drag_started_by(egui::PointerButton::Primary) {
+                    if let Some(ps) = press {
+                        let q = self.snap_pt(self.s2w(rect, ps));
+                        self.pen.push(Node::corner(q));
+                        self.drag = Drag::PenHandle;
+                    }
+                } else if resp.clicked() {
+                    if let Some(q) = cur {
+                        let q = self.snap_pt(q);
+                        if self.pen.len() >= 3 && self.w2s(rect, self.pen[0].p).distance(self.w2s(rect, q)) < 8.0 {
+                            self.finish_pen(true);
+                        } else {
+                            self.pen.push(Node::corner(q));
+                        }
+                    }
+                }
+            }
+            Tool::Knife => {
+                if resp.drag_started_by(egui::PointerButton::Primary) {
+                    if let Some(ps) = press {
+                        let q = self.s2w(rect, ps);
+                        self.drag = Drag::Knife { start: q, cur: q };
+                    }
+                }
+            }
+            Tool::Guide => {
+                if resp.drag_started_by(egui::PointerButton::Primary) {
+                    if let Some(ps) = press {
+                        let q = self.s2w(rect, ps);
+                        // grabbing an end of the picked line moves that end
+                        let grab = self.guide_ok(self.guide_sel).and_then(|(i, k)| {
+                            let Body::Shape(sh) = &self.items[i].body else { return None };
+                            let g = sh.guides[k];
+                            (0..2).find(|&e| self.w2s(rect, g[e]).distance(ps) < 9.0).map(|e| (i, k, e, g))
+                        });
+                        self.drag = match grab {
+                            Some((item, k, end, line)) => Drag::GuideEnd { item, k, end, line },
+                            None => Drag::Guide { start: q, cur: q },
+                        };
+                    }
+                } else if resp.clicked() {
+                    if let Some(s) = cur_s {
+                        if let Some((i, k, _)) = self.guide_near(rect, s) {
+                            self.guide_sel = Some((i, k));
+                            self.status = format!("Linha {} selecionada: Delete apaga, arraste uma ponta para mudar o ângulo, Esc tira a seleção", k + 1);
+                        } else {
+                            self.guide_sel = None;
+                            if let Some(i) = self.hit_item(self.s2w(rect, s)) {
+                                self.sel = vec![i];
+                            }
+                        }
+                    }
+                }
+            }
+            Tool::Text => {
+                if resp.clicked() {
+                    if let Some(q) = cur {
+                        self.place_text(q);
+                        self.tool = Tool::Select;
+                    }
+                }
+            }
+            Tool::Pan => {}
+        }
+
+        if resp.dragged() {
+            if let Some(q) = cur {
+                self.drag_update(q, mods);
+            }
+        }
+        // dropping a moved object with the right button (or Ctrl) held leaves
+        // the original where it was and puts a copy at the drop point
+        let copy_now = matches!(self.drag, Drag::Move { .. }) && (ctx.input(|i| i.pointer.secondary_down()) || mods.command);
+        if copy_now && !self.copy_hint {
+            self.status = "Solte para criar uma cópia aqui (o original fica no lugar)".into();
+        }
+        self.copy_hint = copy_now;
+        if resp.drag_stopped() {
+            self.drag_end(add, copy_now);
+            self.copy_hint = false;
+        }
+    }
+
+    /// Put moved objects back and add copies where they were dropped.
+    fn drop_copy(&mut self, orig: Vec<(usize, Item)>) {
+        let mut copies: Vec<Item> = Vec::new();
+        for (i, it) in orig {
+            if i < self.items.len() {
+                copies.push(std::mem::replace(&mut self.items[i], it));
+            }
+        }
+        self.regroup(&mut copies);
+        let start = self.items.len();
+        let n = copies.len();
+        self.items.extend(copies);
+        self.sel = (start..self.items.len()).collect();
+        self.status = format!("{n} cópia(s) criada(s)");
+        self.ctx_suppress = true;
+        self.changed();
+    }
+
+    fn start_select_drag(&mut self, rect: Rect, ps: Pos2, mods: egui::Modifiers) {
+        let pw = self.s2w(rect, ps);
+        let b = self.sel_bbox();
+        if b.is_valid() {
+            let hs = self.handles(rect, &b);
+            if let Some(hi) = hs.iter().position(|h| h.distance(ps) < 7.0) {
+                let orig: Vec<(usize, Item)> = self.sel.iter().map(|&i| (i, self.items[i].clone())).collect();
+                self.checkpoint();
+                self.drag = if hi == 8 {
+                    let c = b.center();
+                    Drag::Rotate { center: c, a0: (pw.y - c.y).atan2(pw.x - c.x), orig }
+                } else {
+                    Drag::Scale { handle: hi, bbox: b, orig }
+                };
+                return;
+            }
+        }
+        if let Some(i) = self.hit_item(pw) {
+            if !self.sel.contains(&i) {
+                let m = self.members(i);
+                if mods.shift || mods.command {
+                    self.sel.extend(m);
+                } else {
+                    self.sel = m;
+                }
+            }
+            let orig: Vec<(usize, Item)> = self.sel.iter().map(|&i| (i, self.items[i].clone())).collect();
+            self.checkpoint();
+            self.drag = Drag::Move { start: pw, orig, bmin: self.sel_bbox().min };
+            return;
+        }
+        let on_template = self.template.as_ref().map_or(false, |t| {
+            let h = t.width_mm * t.aspect;
+            t.visible && mods.alt && (pw.x - t.center.x).abs() < t.width_mm / 2.0 && (pw.y - t.center.y).abs() < h / 2.0
+        });
+        self.drag = if on_template {
+            Drag::Template { start: pw, orig: self.template.as_ref().unwrap().center }
+        } else if self.lasso {
+            Drag::Lasso { pts: vec![pw], nodes: false }
+        } else {
+            Drag::Box { start: pw, cur: pw }
+        };
+    }
+
+    fn drag_update(&mut self, q: P, mods: egui::Modifiers) {
+        let snap = self.snap;
+        let g = self.grid_mm / 2.0;
+        let snapf = |q: P| if snap { p((q.x / g).round() * g, (q.y / g).round() * g) } else { q };
+        let mut status = None;
+        match &mut self.drag {
+            Drag::Move { start, orig, bmin } => {
+                let mut d = q - *start;
+                // Shift: only across or only up/down, whichever is bigger
+                if mods.shift {
+                    if d.x.abs() >= d.y.abs() {
+                        d.y = 0.0;
+                        status = Some("Movendo só na horizontal (Shift)".to_string());
+                    } else {
+                        d.x = 0.0;
+                        status = Some("Movendo só na vertical (Shift)".to_string());
+                    }
+                }
+                if snap {
+                    let s = snapf(*bmin + d) - *bmin;
+                    d = p(if d.x == 0.0 { 0.0 } else { s.x }, if d.y == 0.0 { 0.0 } else { s.y });
+                }
+                let t = Affine::translate(d.x, d.y);
+                for (i, it) in orig.iter() {
+                    let mut n = it.clone();
+                    n.transform(&t);
+                    self.items[*i] = n;
+                }
+                self.dirty = true;
+            }
+            Drag::Scale { handle, bbox, orig } => {
+                let b = *bbox;
+                let (hx, hy) = match *handle {
+                    0 => (b.min.x, b.min.y),
+                    1 => (b.center().x, b.min.y),
+                    2 => (b.max.x, b.min.y),
+                    3 => (b.max.x, b.center().y),
+                    4 => (b.max.x, b.max.y),
+                    5 => (b.center().x, b.max.y),
+                    6 => (b.min.x, b.max.y),
+                    _ => (b.min.x, b.center().y),
+                };
+                let anchor = p(b.min.x + b.max.x - hx, b.min.y + b.max.y - hy);
+                let fx = if (hx - anchor.x).abs() > 1e-6 { (q.x - anchor.x) / (hx - anchor.x) } else { 1.0 };
+                let fy = if (hy - anchor.y).abs() > 1e-6 { (q.y - anchor.y) / (hy - anchor.y) } else { 1.0 };
+                let clampf = |f: f64| if f.abs() < 0.02 { 0.02f64.copysign(f) } else { f };
+                let (sx, sy) = match *handle {
+                    1 | 5 => (1.0, clampf(fy)),
+                    3 | 7 => (clampf(fx), 1.0),
+                    _ if mods.shift => (clampf(fx), clampf(fy)),
+                    _ => {
+                        let s = clampf(if fx.abs() > fy.abs() { fx } else { fy });
+                        (s, s)
+                    }
+                };
+                let t = Affine::scale_about(anchor, sx, sy);
+                for (i, it) in orig.iter() {
+                    let mut n = it.clone();
+                    n.transform(&t);
+                    self.items[*i] = n;
+                }
+                status = Some(format!("Tamanho {:.1} × {:.1} mm", b.w() * sx.abs(), b.h() * sy.abs()));
+                self.dirty = true;
+            }
+            Drag::Rotate { center, a0, orig } => {
+                let mut a = (q.y - center.y).atan2(q.x - center.x) - *a0;
+                if mods.shift {
+                    let step = 15f64.to_radians();
+                    a = (a / step).round() * step;
+                }
+                let t = Affine::rotate_about(*center, a);
+                for (i, it) in orig.iter() {
+                    let mut n = it.clone();
+                    n.transform(&t);
+                    self.items[*i] = n;
+                }
+                status = Some(format!("Rotação {:.0}°", a.to_degrees()));
+                self.dirty = true;
+            }
+            Drag::Box { cur: c, .. } | Drag::NodeBox { cur: c, .. } => *c = q,
+            Drag::Lasso { pts, .. } => {
+                if pts.last().map_or(true, |l| l.dist(q) > 0.3) {
+                    pts.push(q);
+                }
+            }
+            Drag::Nodes { start, orig } => {
+                let mut d = q - *start;
+                if mods.shift {
+                    if d.x.abs() >= d.y.abs() {
+                        d.y = 0.0;
+                    } else {
+                        d.x = 0.0;
+                    }
+                }
+                for ((it, si, ni), n0) in orig.iter() {
+                    if let Some(Body::Shape(sh)) = self.items.get_mut(*it).map(|i| &mut i.body) {
+                        if let Some(n) = sh.paths.get_mut(*si).and_then(|s| s.nodes.get_mut(*ni)) {
+                            n.p = n0.p + d;
+                            n.cin = n0.cin + d;
+                            n.cout = n0.cout + d;
+                        }
+                    }
+                }
+                let items: std::collections::BTreeSet<usize> = orig.iter().map(|x| x.0 .0).collect();
+                for it in items {
+                    if let Some(i) = self.items.get_mut(it) {
+                        i.touch();
+                    }
+                }
+                status = Some(format!("{} pontos: {:+.1}, {:+.1} mm", orig.len(), d.x, d.y));
+                self.dirty = true;
+            }
+            Drag::Template { start, orig } => {
+                let d = q - *start;
+                if let Some(t) = &mut self.template {
+                    t.center = *orig + d;
+                }
+            }
+            Drag::Node { item, sub, node, part } => {
+                let q = snapf(q);
+                if let Some(Body::Shape(sh)) = self.items.get_mut(*item).map(|i| &mut i.body) {
+                    if let Some(n) = sh.paths.get_mut(*sub).and_then(|s| s.nodes.get_mut(*node)) {
+                        match part {
+                            0 => {
+                                let d = q - n.p;
+                                n.p = q;
+                                n.cin = n.cin + d;
+                                n.cout = n.cout + d;
+                            }
+                            1 => {
+                                n.cin = q;
+                                if !mods.alt && n.has_out() {
+                                    let l = n.cout.dist(n.p);
+                                    n.cout = n.p + (n.p - q).norm() * l;
+                                }
+                            }
+                            _ => {
+                                n.cout = q;
+                                if !mods.alt && n.has_in() {
+                                    let l = n.cin.dist(n.p);
+                                    n.cin = n.p + (n.p - q).norm() * l;
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(i) = self.items.get_mut(*item) {
+                    i.touch();
+                }
+                self.dirty = true;
+            }
+            Drag::NewShape { start, cur: c } => {
+                let mut q = snapf(q);
+                // Shift: a square / circle (equal width and height)
+                if mods.shift {
+                    let d = q - *start;
+                    let s = d.x.abs().max(d.y.abs());
+                    q = *start + p(s.copysign(if d.x == 0.0 { 1.0 } else { d.x }), s.copysign(if d.y == 0.0 { 1.0 } else { d.y }));
+                }
+                *c = q;
+                status = Some(format!("{:.1} × {:.1} mm{}", (q.x - start.x).abs(), (q.y - start.y).abs(), if mods.shift { " (Shift: lados iguais)" } else { " — Shift: lados iguais" }));
+            }
+            Drag::Pencil { pts } => {
+                if pts.last().map_or(true, |l| l.dist(q) > 0.15) {
+                    pts.push(q);
+                }
+            }
+            Drag::Guide { start, cur: c } => {
+                let mut q = q;
+                if mods.shift {
+                    // 15° steps
+                    let d = q - *start;
+                    let step = 15f64.to_radians();
+                    let a = (d.y.atan2(d.x) / step).round() * step;
+                    q = *start + p(a.cos(), a.sin()) * d.len();
+                }
+                *c = q;
+                status = Some(format!("Linha a {:.0}°", crate::guided::guide_angle(&[*start, q])));
+            }
+            Drag::Knife { start, cur: c } => {
+                let mut q = q;
+                if mods.shift {
+                    let d = q - *start;
+                    let step = 15f64.to_radians();
+                    let a = (d.y.atan2(d.x) / step).round() * step;
+                    q = *start + p(a.cos(), a.sin()) * d.len();
+                }
+                *c = q;
+                status = Some(format!("Faca: {:.1} mm a {:.0}° — solte para cortar", start.dist(q), crate::guided::guide_angle(&[*start, q])));
+            }
+            Drag::GuideEnd { end, line, .. } => {
+                let mut q = q;
+                let other = line[1 - *end];
+                if mods.shift {
+                    let d = q - other;
+                    let step = 15f64.to_radians();
+                    let a = (d.y.atan2(d.x) / step).round() * step;
+                    q = other + p(a.cos(), a.sin()) * d.len();
+                }
+                line[*end] = q;
+                status = Some(format!("Linha a {:.0}°", crate::guided::guide_angle(line)));
+            }
+            Drag::PenHandle => {
+                if let Some(n) = self.pen.last_mut() {
+                    let d = q - n.p;
+                    if d.len() > 0.3 {
+                        n.cout = n.p + d;
+                        n.cin = n.p - d;
+                    }
+                }
+            }
+            Drag::None => {}
+        }
+        if let Some(s) = status {
+            self.status = s;
+        }
+    }
+
+    fn drag_end(&mut self, add: bool, copy: bool) {
+        match std::mem::replace(&mut self.drag, Drag::None) {
+            Drag::Move { orig, .. } if copy => self.drop_copy(orig),
+            Drag::Guide { start, cur } => self.add_guide(start, cur),
+            Drag::Knife { start, cur } => self.knife_cut(start, cur),
+            Drag::GuideEnd { item, k, line, .. } => self.finish_guide_end(item, k, line),
+            Drag::Box { start, cur } => {
+                let mut b = BBox::empty();
+                b.add(start);
+                b.add(cur);
+                let hits: Vec<usize> = (0..self.items.len()).filter(|&i| self.items[i].visible && self.items[i].bbox().intersects(&b)).collect();
+                if add {
+                    for h in hits {
+                        if !self.sel.contains(&h) {
+                            self.sel.push(h);
+                        }
+                    }
+                } else {
+                    self.sel = hits;
+                }
+                self.expand_groups();
+            }
+            Drag::Lasso { pts, nodes: false } => {
+                if pts.len() < 3 {
+                    return;
+                }
+                let hits = lasso_hits(&self.items, &pts);
+                if add {
+                    for h in hits {
+                        if !self.sel.contains(&h) {
+                            self.sel.push(h);
+                        }
+                    }
+                } else {
+                    self.sel = hits;
+                }
+                self.expand_groups();
+                self.status = format!("{} objeto(s) no laço", self.sel.len());
+            }
+            Drag::Lasso { pts, nodes: true } => {
+                if pts.len() >= 3 {
+                    self.pick_nodes(|q| in_lasso(q, &pts), add);
+                }
+            }
+            Drag::NodeBox { start, cur } => {
+                let mut b = BBox::empty();
+                b.add(start);
+                b.add(cur);
+                self.pick_nodes(|q| q.x >= b.min.x && q.x <= b.max.x && q.y >= b.min.y && q.y <= b.max.y, add);
+            }
+            Drag::Nodes { .. } => self.changed(),
+            Drag::NewShape { start, cur } => {
+                if start.dist(cur) > 1.0 {
+                    let (shape, name) = self.new_shape(start, cur);
+                    self.checkpoint();
+                    self.items.push(Item::shape(format!("{name} {}", self.items.len() + 1), shape));
+                    self.sel = vec![self.items.len() - 1];
+                    self.changed();
+                }
+            }
+            Drag::Pencil { pts } => self.finish_pencil(&pts),
+            Drag::Move { .. } | Drag::Scale { .. } | Drag::Rotate { .. } | Drag::Node { .. } => self.changed(),
+            _ => {}
+        }
+    }
+
+    fn draw(&self, painter: &egui::Painter, rect: Rect) {
+        let z = self.zoom;
+        let hw = self.hoop.w / 2.0;
+        let hh = self.hoop.h / 2.0;
+        let th = self.theme();
+        let page = Rect::from_two_pos(self.w2s(rect, p(-hw, -hh)), self.w2s(rect, p(hw, hh)));
+        painter.rect_filled(page.translate(egui::vec2(3.0, 3.0)), 0.0, th.shadow);
+        painter.rect_filled(page, 0.0, th.fabric);
+        if self.show_grid {
+            let g = self.grid_mm;
+            let dot = th.grid;
+            if g as f32 * z > 6.0 {
+                let mut x = 0.0;
+                while x <= hw + 1e-6 {
+                    let mut y = 0.0;
+                    while y <= hh + 1e-6 {
+                        for (sx, sy) in [(x, y), (-x, y), (x, -y), (-x, -y)] {
+                            painter.circle_filled(self.w2s(rect, p(sx, sy)), 1.0, dot);
+                        }
+                        y += g;
+                    }
+                    x += g;
+                }
+            }
+            let axis = Stroke::new(1.0, th.axis);
+            painter.line_segment([self.w2s(rect, p(-hw, 0.0)), self.w2s(rect, p(hw, 0.0))], axis);
+            painter.line_segment([self.w2s(rect, p(0.0, -hh)), self.w2s(rect, p(0.0, hh))], axis);
+        }
+        painter.rect_stroke(page, 0.0, Stroke::new(1.0, th.border), StrokeKind::Outside);
+
+        if let Some(t) = &self.template {
+            if t.visible {
+                let h = t.width_mm * t.aspect;
+                let r = Rect::from_two_pos(
+                    self.w2s(rect, p(t.center.x - t.width_mm / 2.0, t.center.y - h / 2.0)),
+                    self.w2s(rect, p(t.center.x + t.width_mm / 2.0, t.center.y + h / 2.0)),
+                );
+                let a = (t.opacity * 255.0) as u8;
+                painter.image(t.tex.id(), r, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::from_white_alpha(a));
+            }
+        }
+
+        if self.show_stitches {
+            self.draw_stitches(painter, rect);
+        }
+
+        for (i, it) in self.items.iter().enumerate() {
+            if !it.visible {
+                continue;
+            }
+            let selected = self.sel.contains(&i);
+            if let Body::Shape(s) = &it.body {
+                if self.show_outlines || selected || !self.show_stitches {
+                    let col = if selected {
+                        SEL_BLUE
+                    } else if s.sew.line != LineKind::None {
+                        c32(s.sew.line_color)
+                    } else {
+                        c32(s.sew.fill_color)
+                    };
+                    for sp in &s.paths {
+                        let mut pts: Vec<Pos2> = sp.flatten().iter().map(|q| self.w2s(rect, *q)).collect();
+                        if sp.closed && !pts.is_empty() {
+                            pts.push(pts[0]);
+                        }
+                        if pts.len() >= 2 {
+                            if selected && self.show_stitches {
+                                dashed(painter, &pts, Stroke::new(1.0, col));
+                            } else {
+                                painter.add(egui::Shape::line(pts, Stroke::new(1.5, col)));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if self.tool == Tool::Select && !self.sel.is_empty() {
+            let b = self.sel_bbox();
+            if b.is_valid() {
+                let hs = self.handles(rect, &b);
+                let fr = Rect::from_two_pos(hs[0], hs[4]);
+                painter.rect_stroke(fr, 0.0, Stroke::new(1.0, th.frame), StrokeKind::Middle);
+                painter.line_segment([hs[1], hs[8]], Stroke::new(1.0, th.frame));
+                for h in &hs[..8] {
+                    painter.rect_filled(Rect::from_center_size(*h, egui::vec2(7.0, 7.0)), 0.0, th.handle);
+                }
+                painter.circle_filled(hs[8], 4.5, Color32::from_rgb(230, 30, 30));
+            }
+        }
+        if self.copy_hint {
+            // a "+" badge by the pointer: dropping makes a copy
+            if let Some(c) = self.cursor_mm {
+                let s = self.w2s(rect, c) + egui::vec2(14.0, 14.0);
+                painter.circle_filled(s, 9.0, Color32::from_rgb(40, 160, 70));
+                painter.text(s, Align2::CENTER_CENTER, "+", FontId::proportional(15.0), Color32::WHITE);
+            }
+        }
+
+        if self.tool == Tool::Nodes {
+            for &i in &self.sel {
+                if let Some(Body::Shape(s)) = self.items.get(i).map(|x| &x.body) {
+                    for (si, sp) in s.paths.iter().enumerate() {
+                        for (ni, n) in sp.nodes.iter().enumerate() {
+                            let np = self.w2s(rect, n.p);
+                            let main = self.node_sel == Some((i, si, ni));
+                            let active = main || self.nodes_sel.contains(&(i, si, ni));
+                            if main {
+                                for h in [n.cin, n.cout] {
+                                    if h.dist(n.p) > 1e-9 {
+                                        let hs = self.w2s(rect, h);
+                                        painter.line_segment([np, hs], Stroke::new(1.0, SEL_BLUE));
+                                        painter.circle_filled(hs, 3.5, SEL_BLUE);
+                                    }
+                                }
+                            }
+                            let r = Rect::from_center_size(np, egui::vec2(7.0, 7.0));
+                            painter.rect_filled(r, 0.0, if active { SEL_BLUE } else { Color32::WHITE });
+                            painter.rect_stroke(r, 0.0, Stroke::new(1.0, SEL_BLUE), StrokeKind::Middle);
+                        }
+                    }
+                }
+            }
+        }
+
+        // orientation lines of the selected objects
+        let guide_col = Color32::from_rgb(255, 140, 0);
+        let pick_col = Color32::from_rgb(0, 200, 255);
+        let picked = self.guide_ok(self.guide_sel);
+        let hovered = self.guide_ok(self.guide_hover);
+        let moving = if let Drag::GuideEnd { item, k, .. } = &self.drag { Some((*item, *k)) } else { None };
+        for &i in &self.sel {
+            if let Some(Body::Shape(s)) = self.items.get(i).map(|x| &x.body) {
+                if self.tool != Tool::Guide && s.sew.dir_mode != DirMode::Manual {
+                    continue;
+                }
+                for (k, g) in s.guides.iter().enumerate() {
+                    if moving == Some((i, k)) {
+                        continue;
+                    }
+                    let hi = picked == Some((i, k)) || hovered == Some((i, k));
+                    let (col, w) = if hi { (pick_col, 3.5) } else { (guide_col, 2.0) };
+                    let (a, b) = (self.w2s(rect, g[0]), self.w2s(rect, g[1]));
+                    painter.line_segment([a, b], Stroke::new(w + 1.5, Color32::from_black_alpha(90)));
+                    painter.line_segment([a, b], Stroke::new(w, col));
+                    let r = if picked == Some((i, k)) { 5.5 } else { 3.5 };
+                    painter.circle_filled(a, r, col);
+                    painter.circle_filled(b, r, col);
+                    if self.tool == Tool::Guide || hi {
+                        painter.text(a.lerp(b, 0.5) + egui::vec2(6.0, -6.0), Align2::LEFT_BOTTOM, format!("{} · {:.0}°", k + 1, crate::guided::guide_angle(g)), FontId::proportional(12.0), col);
+                    }
+                }
+            }
+        }
+
+        let preview = match &self.drag {
+            Drag::Guide { start, cur } => Some(([*start, *cur], None)),
+            Drag::GuideEnd { item, k, line, .. } => Some((*line, Some((*item, *k)))),
+            _ => None,
+        };
+        if let Some((line, skip)) = preview {
+            let problem = self.guide_problem(line[0], line[1], skip);
+            let col = if problem.is_none() { Color32::from_rgb(40, 170, 70) } else { Color32::from_rgb(220, 50, 50) };
+            let (a, b) = (self.w2s(rect, line[0]), self.w2s(rect, line[1]));
+            painter.line_segment([a, b], Stroke::new(2.0, col));
+            painter.circle_filled(a, 3.5, col);
+            painter.circle_filled(b, 3.5, col);
+            let ang = crate::guided::guide_angle(&line);
+            let label = match problem {
+                None => format!("{ang:.0}°"),
+                Some(why) => format!("{ang:.0}° — {why}"),
+            };
+            painter.text(b + egui::vec2(10.0, 10.0), Align2::LEFT_TOP, label, FontId::proportional(12.0), col);
+        }
+
+        if let Drag::Knife { start, cur } = &self.drag {
+            let col = Color32::from_rgb(235, 70, 60);
+            let (a, b) = (self.w2s(rect, *start), self.w2s(rect, *cur));
+            let len = a.distance(b);
+            if len > 0.5 {
+                // dashed cutting line
+                let dir = (b - a) / len;
+                let mut t = 0.0;
+                while t < len {
+                    let e = (t + 7.0).min(len);
+                    painter.line_segment([a + dir * t, a + dir * e], Stroke::new(2.0, col));
+                    t += 11.0;
+                }
+            }
+            painter.circle_filled(a, 3.5, col);
+            painter.text(b + egui::vec2(10.0, 10.0), Align2::LEFT_TOP, "🔪", FontId::proportional(16.0), col);
+        }
+
+        // where the Organizar dialog would put its copies / lines
+        let arr_col = Color32::from_rgb(230, 120, 20);
+        for o in self.arrange_preview() {
+            let pts: Vec<Pos2> = o.iter().map(|q| self.w2s(rect, *q)).collect();
+            dashed(painter, &pts, Stroke::new(1.5, arr_col));
+        }
+
+        match &self.drag {
+            Drag::Box { start, cur } | Drag::NodeBox { start, cur } => {
+                let r = Rect::from_two_pos(self.w2s(rect, *start), self.w2s(rect, *cur));
+                painter.rect_filled(r, 0.0, Color32::from_rgba_unmultiplied(30, 90, 220, 30));
+                painter.rect_stroke(r, 0.0, Stroke::new(1.0, SEL_BLUE), StrokeKind::Middle);
+            }
+            Drag::Lasso { pts, .. } => {
+                let mut s: Vec<Pos2> = pts.iter().map(|q| self.w2s(rect, *q)).collect();
+                if s.len() >= 3 {
+                    s.push(s[0]);
+                }
+                dashed(painter, &s, Stroke::new(1.5, SEL_BLUE));
+            }
+            Drag::Pencil { pts } => {
+                let s: Vec<Pos2> = pts.iter().map(|q| self.w2s(rect, *q)).collect();
+                painter.add(egui::Shape::line(s, Stroke::new(2.0, SEL_BLUE)));
+            }
+            Drag::NewShape { start, cur } => {
+                let (shape, _) = self.new_shape(*start, *cur);
+                for sp in &shape.paths {
+                    let mut pts: Vec<Pos2> = sp.flatten().iter().map(|q| self.w2s(rect, *q)).collect();
+                    if sp.closed && !pts.is_empty() {
+                        pts.push(pts[0]);
+                    }
+                    painter.add(egui::Shape::line(pts, Stroke::new(1.5, SEL_BLUE)));
+                }
+                painter.text(
+                    self.w2s(rect, *cur) + egui::vec2(10.0, 10.0),
+                    Align2::LEFT_TOP,
+                    format!("{:.1} × {:.1} mm", (cur.x - start.x).abs(), (cur.y - start.y).abs()),
+                    FontId::proportional(12.0),
+                    th.ink,
+                );
+            }
+            _ => {}
+        }
+        if self.tool == Tool::Pen && !self.pen.is_empty() {
+            let mut nodes = self.pen.clone();
+            if let (Some(c), Drag::None) = (self.cursor_mm, &self.drag) {
+                nodes.push(Node::corner(self.snap_pt(c)));
+            }
+            let sp = SubPath { nodes, closed: false };
+            let pts: Vec<Pos2> = sp.flatten().iter().map(|q| self.w2s(rect, *q)).collect();
+            painter.add(egui::Shape::line(pts, Stroke::new(1.5, SEL_BLUE)));
+            for n in &self.pen {
+                painter.rect_filled(Rect::from_center_size(self.w2s(rect, n.p), egui::vec2(6.0, 6.0)), 0.0, SEL_BLUE);
+            }
+        }
+
+        self.draw_rulers(painter, rect);
+    }
+
+    fn draw_stitches(&self, painter: &egui::Painter, rect: Rect) {
+        let limit = if self.sim_pos >= self.stream.len() as f64 { usize::MAX } else { self.sim_pos as usize };
+        // a sewn thread is about 0.4 mm wide
+        let tw = (0.4 * self.zoom).clamp(1.2, 9.0);
+        let realistic = self.realistic;
+        let flush = |line: &mut Vec<Pos2>, color: u8| {
+            if line.len() >= 2 {
+                let pts = std::mem::take(line);
+                let c = c32(color);
+                if realistic {
+                    let mut mesh = egui::Mesh::default();
+                    for w in pts.windows(2) {
+                        thread_quad(&mut mesh, w[0], w[1], c, tw);
+                    }
+                    painter.add(egui::Shape::mesh(mesh));
+                } else {
+                    painter.add(egui::Shape::line(pts, Stroke::new(1.0, c)));
+                }
+            } else {
+                line.clear();
+            }
+        };
+        let mut color = self.runs.first().map(|r| r.color).unwrap_or(20);
+        let mut pos = p(0.0, 0.0);
+        let mut line: Vec<Pos2> = Vec::new();
+        let mut last_drawn = None;
+        for (k, c) in self.stream.iter().enumerate() {
+            if k >= limit {
+                break;
+            }
+            match c {
+                Cmd::Stitch(q) => {
+                    if line.is_empty() {
+                        line.push(self.w2s(rect, pos));
+                    }
+                    line.push(self.w2s(rect, *q));
+                    pos = *q;
+                    last_drawn = Some(*q);
+                    if line.len() > 4000 {
+                        let last = *line.last().unwrap();
+                        flush(&mut line, color);
+                        line.push(last);
+                    }
+                }
+                Cmd::Jump(q, _) => {
+                    flush(&mut line, color);
+                    if self.show_jumps && k > 0 {
+                        painter.line_segment([self.w2s(rect, pos), self.w2s(rect, *q)], Stroke::new(0.7, Color32::from_rgba_unmultiplied(220, 0, 0, 140)));
+                    }
+                    pos = *q;
+                }
+                Cmd::ColorChange(c) => {
+                    flush(&mut line, color);
+                    color = *c;
+                }
+                Cmd::End => {}
+            }
+        }
+        flush(&mut line, color);
+        if limit != usize::MAX {
+            if let Some(q) = last_drawn {
+                painter.circle_stroke(self.w2s(rect, q), 6.0, Stroke::new(2.0, Color32::from_rgb(230, 30, 30)));
+            }
+        }
+    }
+
+    fn draw_rulers(&self, painter: &egui::Painter, rect: Rect) {
+        let t = 18.0;
+        let th = self.theme();
+        let bg = th.ruler_bg;
+        painter.rect_filled(Rect::from_min_max(rect.min, Pos2::new(rect.max.x, rect.min.y + t)), 0.0, bg);
+        painter.rect_filled(Rect::from_min_max(rect.min, Pos2::new(rect.min.x + t, rect.max.y)), 0.0, bg);
+        let ink = th.ruler_ink;
+        let z = self.zoom as f64;
+        let step = [1.0, 2.0, 5.0, 10.0, 20.0, 50.0, 100.0].into_iter().find(|s| s * z >= 6.0).unwrap_or(100.0);
+        let label_every = [5.0, 10.0, 20.0, 50.0, 100.0, 200.0, 500.0].into_iter().find(|s| s * z >= 45.0).unwrap_or(500.0);
+        let is_major = |v: f64| ((v / label_every) - (v / label_every).round()).abs() < 1e-6;
+        let w0 = self.s2w(rect, rect.min);
+        let w1 = self.s2w(rect, rect.max);
+        let mut x = (w0.x / step).floor() * step;
+        while x <= w1.x {
+            let sx = self.w2s(rect, p(x, 0.0)).x;
+            if sx > rect.min.x + t {
+                let major = is_major(x);
+                let len = if major { 10.0 } else { 4.0 };
+                painter.line_segment([Pos2::new(sx, rect.min.y + t - len), Pos2::new(sx, rect.min.y + t)], Stroke::new(1.0, ink));
+                if major {
+                    painter.text(Pos2::new(sx + 2.0, rect.min.y + 1.0), Align2::LEFT_TOP, format!("{}", x.round() as i64), FontId::proportional(9.5), ink);
+                }
+            }
+            x += step;
+        }
+        let mut y = (w0.y / step).floor() * step;
+        while y <= w1.y {
+            let sy = self.w2s(rect, p(0.0, y)).y;
+            if sy > rect.min.y + t {
+                let major = is_major(y);
+                let len = if major { 10.0 } else { 4.0 };
+                painter.line_segment([Pos2::new(rect.min.x + t - len, sy), Pos2::new(rect.min.x + t, sy)], Stroke::new(1.0, ink));
+                if major {
+                    painter.text(Pos2::new(rect.min.x + 1.0, sy + 1.0), Align2::LEFT_TOP, format!("{}", y.round() as i64), FontId::proportional(9.5), ink);
+                }
+            }
+            y += step;
+        }
+        painter.rect_filled(Rect::from_min_size(rect.min, egui::vec2(t, t)), 0.0, th.ruler_corner);
+        painter.text(rect.min + egui::vec2(2.0, 3.0), Align2::LEFT_TOP, "mm", FontId::proportional(9.0), ink);
+        if let Some(c) = self.cursor_mm {
+            let s = self.w2s(rect, c);
+            painter.line_segment([Pos2::new(s.x, rect.min.y), Pos2::new(s.x, rect.min.y + t)], Stroke::new(1.0, Color32::RED));
+            painter.line_segment([Pos2::new(rect.min.x, s.y), Pos2::new(rect.min.x + t, s.y)], Stroke::new(1.0, Color32::RED));
+        }
+    }
+}
+
+fn shade(c: Color32, k: f32) -> Color32 {
+    let f = |v: u8| (v as f32 * k).clamp(0.0, 255.0) as u8;
+    Color32::from_rgb(f(c.r()), f(c.g()), f(c.b()))
+}
+
+fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
+    let f = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t) as u8;
+    Color32::from_rgb(f(a.r(), b.r()), f(a.g(), b.g()), f(a.b(), b.b()))
+}
+
+/// One stitch drawn as a lit, rounded thread: a soft shadow on the fabric,
+/// dark edges, a sheen along its middle that is brightest where the thread
+/// lies across the light (from the top left), and slightly darker ends where
+/// it dives into the needle hole.
+fn thread_quad(mesh: &mut egui::Mesh, a: Pos2, b: Pos2, c: Color32, tw: f32) {
+    let d = b - a;
+    let len = d.length();
+    if len < 0.05 {
+        return;
+    }
+    let dir = d / len;
+    let nrm = egui::vec2(-dir.y, dir.x);
+    // light from the top left; a thread lying across it shines the most
+    let light = egui::vec2(-0.7071, -0.7071);
+    let across = 1.0 - (dir.x * light.x + dir.y * light.y).abs();
+    let body = shade(c, 0.80 + 0.22 * across);
+    let edge = shade(c, 0.42);
+    let hi = mix(body, Color32::WHITE, 0.12 + 0.30 * across);
+    let tip = shade(c, 0.62);
+    // ends pulled in a little, so stitches read as separate threads
+    let inset = (tw * 0.22).min(len * 0.2);
+    let a = a + dir * inset;
+    let b = b - dir * inset;
+    let h = nrm * (tw * 0.5);
+
+    // shadow
+    let o = egui::vec2(0.35, 0.55) * (tw * 0.45);
+    let sh = Color32::from_black_alpha(60);
+    let base = mesh.vertices.len() as u32;
+    let ext = dir * (tw * 0.15);
+    for q in [a - ext + o - h * 1.1, a - ext + o + h * 1.1, b + ext + o + h * 1.1, b + ext + o - h * 1.1] {
+        mesh.colored_vertex(q, sh);
+    }
+    mesh.add_triangle(base, base + 1, base + 2);
+    mesh.add_triangle(base, base + 2, base + 3);
+
+    // thread: three lanes across (edge, sheen, edge) at the ends and middle
+    let m = a.lerp(b, 0.5);
+    let base = mesh.vertices.len() as u32;
+    for (q, mid) in [(a, false), (m, true), (b, false)] {
+        mesh.colored_vertex(q - h, edge);
+        // the sheen sits a little towards the light
+        mesh.colored_vertex(q - h * 0.25, if mid { hi } else { tip });
+        mesh.colored_vertex(q + h, edge);
+    }
+    for s in 0..2u32 {
+        let r0 = base + s * 3;
+        let r1 = r0 + 3;
+        for l in 0..2u32 {
+            mesh.add_triangle(r0 + l, r0 + l + 1, r1 + l + 1);
+            mesh.add_triangle(r0 + l, r1 + l + 1, r1 + l);
+        }
+    }
+    let _ = body;
+}
+
+fn same_sew(a: &Sewing, b: &Sewing) -> bool {
+    a.line == b.line
+        && a.line_color == b.line_color
+        && a.fill == b.fill
+        && a.fill_color == b.fill_color
+        && a.run_pitch == b.run_pitch
+        && a.satin_width == b.satin_width
+        && a.satin_density == b.satin_density
+        && a.fill_density == b.fill_density
+        && a.fill_angle == b.fill_angle
+        && a.fill_stitch_len == b.fill_stitch_len
+        && a.underlay == b.underlay
+        && a.pull_comp == b.pull_comp
+        && a.dir_mode == b.dir_mode
+        && a.skip_under == b.skip_under
+}
+
+fn dashed(painter: &egui::Painter, pts: &[Pos2], stroke: Stroke) {
+    let dash = 5.0;
+    let mut on = true;
+    let mut acc = 0.0;
+    for w in pts.windows(2) {
+        let (a, b) = (w[0], w[1]);
+        let l = a.distance(b);
+        if l < 1e-3 {
+            continue;
+        }
+        let mut t0 = 0.0;
+        while t0 < l {
+            let t1 = (t0 + dash - acc).min(l);
+            if on {
+                painter.line_segment([a + (b - a) * (t0 / l), a + (b - a) * (t1 / l)], stroke);
+            }
+            acc += t1 - t0;
+            if acc >= dash - 1e-3 {
+                acc = 0.0;
+                on = !on;
+            }
+            t0 = t1;
+        }
+    }
+}
+
+fn draw_thumb(painter: &egui::Painter, rect: Rect, it: &Item) {
+    painter.rect_filled(rect, 2.0, Color32::WHITE);
+    painter.rect_stroke(rect, 2.0, Stroke::new(1.0, Color32::from_rgb(60, 90, 200)), StrokeKind::Inside);
+    let b = it.bbox();
+    if !b.is_valid() {
+        return;
+    }
+    let s = ((rect.width() - 8.0) as f64 / b.w().max(0.1)).min((rect.height() - 8.0) as f64 / b.h().max(0.1));
+    let c = b.center();
+    let map = |q: &P| rect.center() + egui::vec2(((q.x - c.x) * s) as f32, ((q.y - c.y) * s) as f32);
+    match &it.body {
+        Body::Stitches(runs) => {
+            for r in runs {
+                for seg in &r.segs {
+                    let pts: Vec<Pos2> = seg.iter().map(map).collect();
+                    if pts.len() >= 2 {
+                        painter.add(egui::Shape::line(pts, Stroke::new(1.0, c32(r.color))));
+                    }
+                }
+            }
+        }
+        Body::Shape(sh) => {
+            let filled = sh.sew.fill != FillKind::None && sh.is_closed();
+            let col = if filled { sh.sew.fill_color } else { sh.sew.line_color };
+            if filled {
+                // quick fill preview with horizontal scanlines
+                let polys: Vec<Vec<P>> = sh.paths.iter().filter(|p| p.closed).map(|p| p.flatten()).collect();
+                let rows = 18;
+                for k in 0..rows {
+                    let y = b.min.y + b.h() * (k as f64 + 0.5) / rows as f64;
+                    let mut xs: Vec<f64> = Vec::new();
+                    for poly in &polys {
+                        for i in 0..poly.len() {
+                            let (a, bb) = (poly[i], poly[(i + 1) % poly.len()]);
+                            if (a.y <= y) != (bb.y <= y) {
+                                xs.push(a.x + (y - a.y) / (bb.y - a.y) * (bb.x - a.x));
+                            }
+                        }
+                    }
+                    xs.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                    for pair in xs.chunks(2) {
+                        if pair.len() == 2 {
+                            painter.line_segment([map(&p(pair[0], y)), map(&p(pair[1], y))], Stroke::new(2.0, c32(col)));
+                        }
+                    }
+                }
+            }
+            for sp in &sh.paths {
+                let mut pts: Vec<Pos2> = sp.flatten().iter().map(map).collect();
+                if sp.closed && !pts.is_empty() {
+                    pts.push(pts[0]);
+                }
+                if pts.len() >= 2 {
+                    let lc = if sh.sew.line != LineKind::None { sh.sew.line_color } else { col };
+                    painter.add(egui::Shape::line(pts, Stroke::new(1.2, c32(lc))));
+                }
+            }
+        }
+    }
+}

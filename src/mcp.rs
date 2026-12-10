@@ -1,0 +1,2278 @@
+//! MCP server: `openstitch --mcp` talks the Model Context Protocol over
+//! standard input and output (JSON-RPC 2.0, one message per line), so an AI
+//! agent (Claude Code and others) can create, inspect, preview and export
+//! embroidery designs with the app's own stitch engine.
+
+use crate::doc::*;
+use crate::geom::*;
+use crate::prims::{ArcKind, Param, Prim};
+use crate::{guided, shapelib, pes, render, stitch, svgimp, text, threads, trace};
+use serde_json::{json, Map, Value};
+use std::io::{BufRead, Write};
+use std::path::PathBuf;
+
+const PROTOCOL: &str = "2025-06-18";
+/// Limits per design and per request (keep a runaway agent in check).
+const MAX_ITEMS: usize = 3000;
+const MAX_SVG_BYTES: usize = 2_000_000;
+const MAX_POINTS: usize = 5000;
+const MAX_TEXT: usize = 500;
+const MAX_GUIDES: usize = 50;
+const MAX_UNDO: usize = 50;
+
+pub struct Server {
+    pub items: Vec<Item>,
+    pub hoop: Hoop,
+    pub name: String,
+    undo: Vec<Vec<Item>>,
+    cache: stitch::Cache,
+    /// the agent server's link to an open window (None inside the window itself)
+    link: Option<crate::agent_link::Client>,
+    /// whether the last call went to the window (to tell the agent when it changes)
+    last_live: Option<bool>,
+}
+
+type R = Result<Vec<Value>, String>;
+
+impl Default for Server {
+    fn default() -> Self {
+        Server::with_doc(Vec::new(), Hoop { w: 130.0, h: 180.0 }, "Sem título".into())
+    }
+}
+
+/// Run the server until standard input closes.
+pub fn run() -> i32 {
+    let mut srv = Server { link: Some(crate::agent_link::Client::default()), ..Server::default() };
+    let stdin = std::io::stdin();
+    let mut out = std::io::stdout().lock();
+    for line in stdin.lock().lines() {
+        let Ok(line) = line else { break };
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let reply = match serde_json::from_str::<Value>(line) {
+            Ok(Value::Array(batch)) => {
+                let r: Vec<Value> = batch.iter().filter_map(|m| srv.handle(m)).collect();
+                if r.is_empty() {
+                    None
+                } else {
+                    Some(Value::Array(r))
+                }
+            }
+            Ok(msg) => srv.handle(&msg),
+            Err(e) => Some(json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32700, "message": format!("JSON inválido: {e}")}})),
+        };
+        if let Some(r) = reply {
+            if writeln!(out, "{r}").and_then(|_| out.flush()).is_err() {
+                break;
+            }
+        }
+    }
+    0
+}
+
+fn text_content(s: impl Into<String>) -> Value {
+    json!({"type": "text", "text": s.into()})
+}
+
+impl Server {
+    /// Answer one JSON-RPC message (None for notifications).
+    pub fn handle(&mut self, msg: &Value) -> Option<Value> {
+        let id = msg.get("id").cloned();
+        let method = msg.get("method").and_then(|m| m.as_str()).unwrap_or("");
+        let params = msg.get("params").cloned().unwrap_or(json!({}));
+        let id = id?; // notifications (initialized, cancelled...) get no answer
+        let result = match method {
+            "initialize" => {
+                let asked = params.get("protocolVersion").and_then(|v| v.as_str()).unwrap_or(PROTOCOL);
+                let ver = if ["2024-11-05", "2025-03-26", "2025-06-18"].contains(&asked) { asked } else { PROTOCOL };
+                Ok(json!({
+                    "protocolVersion": ver,
+                    "capabilities": {"tools": {"listChanged": false}},
+                    "serverInfo": {"name": "openstitch", "version": env!("CARGO_PKG_VERSION")},
+                    "instructions": INSTRUCTIONS,
+                }))
+            }
+            "ping" => Ok(json!({})),
+            "tools/list" => Ok(json!({"tools": tools()})),
+            "tools/call" => {
+                let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let args = params.get("arguments").cloned().unwrap_or(json!({}));
+                let args = if args.is_object() { args } else { json!({}) };
+                if !tools().iter().any(|t| t["name"] == name.as_str()) {
+                    Err((-32602, format!("ferramenta desconhecida: {name}")))
+                } else {
+                    Ok(self.dispatch(&name, &args))
+                }
+            }
+            "resources/list" => Ok(json!({"resources": []})),
+            "prompts/list" => Ok(json!({"prompts": []})),
+            _ => Err((-32601, format!("método não suportado: {method}"))),
+        };
+        Some(match result {
+            Ok(r) => json!({"jsonrpc": "2.0", "id": id, "result": r}),
+            Err((code, m)) => json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": m}}),
+        })
+    }
+
+    /// A server working on a given document (the window lends its own).
+    pub fn with_doc(items: Vec<Item>, hoop: Hoop, name: String) -> Self {
+        Server { items, hoop, name, undo: Vec::new(), cache: stitch::Cache::default(), link: None, last_live: None }
+    }
+
+    /// Give the document back.
+    pub fn into_doc(self) -> (Vec<Item>, Hoop, String) {
+        (self.items, self.hoop, self.name)
+    }
+
+    /// Run a tool here and wrap its answer as an MCP tool result.
+    pub fn call_result(&mut self, name: &str, args: &Value) -> Value {
+        match self.call(name, args) {
+            Ok(content) => json!({"content": content, "isError": false}),
+            Err(e) => json!({"content": [text_content(format!("Erro: {e}"))], "isError": true}),
+        }
+    }
+
+    /// Send a tool call to the open window when there is one that allows the
+    /// agent, else run it here; tell the agent when that changes.
+    fn dispatch(&mut self, name: &str, args: &Value) -> Value {
+        if name == "conexao" {
+            let live = self.link.as_mut().map_or(false, |l| l.connected());
+            self.last_live = Some(live);
+            return json!({"content": [text_content(if live { LIVE_ON } else { LIVE_OFF })], "isError": false});
+        }
+        let (mut result, live) = match self.link.as_mut().map(|l| l.send(name, args)) {
+            Some(crate::agent_link::Sent::Done(v)) => (v, true),
+            _ => (self.call_result(name, args), false),
+        };
+        if self.link.is_some() && self.last_live != Some(live) {
+            self.last_live = Some(live);
+            if let Some(list) = result.get_mut("content").and_then(|c| c.as_array_mut()) {
+                list.push(text_content(if live { LIVE_ON } else { LIVE_OFF }));
+            }
+        }
+        result
+    }
+
+    fn checkpoint(&mut self) {
+        self.undo.push(self.items.clone());
+        if self.undo.len() > MAX_UNDO {
+            self.undo.remove(0);
+        }
+    }
+
+    pub fn runs(&mut self) -> Vec<Run> {
+        stitch::build_runs(&self.items, &mut self.cache)
+    }
+
+    /// Call one tool.
+    pub fn call(&mut self, name: &str, a: &Value) -> R {
+        match name {
+            "novo_desenho" => self.t_new(a),
+            "abrir" => self.t_open(a),
+            "listar_objetos" => self.t_list(),
+            "listar_formas" => self.t_list_library(a),
+            "excluir_objetos" => self.t_delete(a),
+            "mover_objetos" => self.t_move(a),
+            "girar_objetos" => self.t_rotate(a),
+            "redimensionar_objetos" => self.t_resize(a),
+            "espelhar_objetos" => self.t_mirror(a),
+            "salvar_projeto" => self.t_save(a),
+            "exportar_pes" => self.t_export(a),
+            "estatisticas" => self.t_stats(),
+            "previa" => self.t_preview(a),
+            "desfazer" => self.t_undo(),
+            "adicionar_svg" => self.t_svg(a),
+            "adicionar_forma" => self.t_shape(a),
+            "adicionar_texto" => self.t_text(a),
+            "definir_costura" => self.t_sewing(a),
+            "definir_cor" => self.t_color(a),
+            "listar_linhas" => Ok(vec![text_content(thread_table())]),
+            "agrupar" => self.t_group(a, true),
+            "desagrupar" => self.t_group(a, false),
+            "ordem_de_costura" => self.t_order(a),
+            "otimizar_ordem" => self.t_optimize(),
+            "alinhar" => self.t_align(a),
+            "centralizar" => self.t_center(a),
+            "recortar_sobreposicao" => self.t_cut(a),
+            "cortar_com_faca" => self.t_knife(a),
+            "travar_objetos" => self.t_lock(a),
+            "editar_forma" => self.t_edit_shape(a),
+            "unir" => self.t_weld(a),
+            "intersecao" => self.t_intersect(a),
+            "regiao_para_linha" => self.t_region_line(a),
+            "linhas_paralelas" => self.t_offset(a),
+            "dividir_no_ponto" => self.t_split(a),
+            "copiar_espelhado" => self.t_copy(a, "espelhado"),
+            "copiar_em_linha" => self.t_copy(a, "linha"),
+            "copiar_em_grade" => self.t_copy(a, "grade"),
+            "copiar_em_circulo" => self.t_copy(a, "circulo"),
+            "padrao_floral" => self.t_floral(a),
+            "ajuda" => Ok(vec![text_content(GUIDE)]),
+            "conexao" => Ok(vec![text_content(LIVE_ON)]),
+            _ => Err(format!("ferramenta desconhecida: {name}")),
+        }
+    }
+
+    // ------------------------------------------------------------ helpers
+
+    /// Object numbers (1-based) from `objetos`: a list of numbers or "todos".
+    fn targets(&self, a: &Value, default_all: bool) -> Result<Vec<usize>, String> {
+        let v = a.get("objetos");
+        // "todos" leaves out locked objects, like Ctrl+A in the window
+        let all = || (0..self.items.len()).filter(|&i| !self.items[i].locked).collect::<Vec<_>>();
+        let out = match v {
+            None | Some(Value::Null) if default_all => all(),
+            None | Some(Value::Null) => return Err("informe 'objetos' (lista de números de listar_objetos, ou \"todos\")".into()),
+            Some(Value::String(s)) if s == "todos" => all(),
+            Some(Value::Number(n)) => vec![self.index(n.as_u64().unwrap_or(0))?],
+            Some(Value::Array(list)) => {
+                let mut o = Vec::new();
+                for x in list {
+                    let n = x.as_u64().ok_or("'objetos' deve ter apenas números inteiros")?;
+                    let i = self.index(n)?;
+                    if !o.contains(&i) {
+                        o.push(i);
+                    }
+                }
+                o
+            }
+            _ => return Err("'objetos' deve ser uma lista de números ou \"todos\"".into()),
+        };
+        if out.is_empty() {
+            return Err("nenhum objeto no desenho".into());
+        }
+        Ok(out)
+    }
+
+    fn index(&self, n: u64) -> Result<usize, String> {
+        if n == 0 || n as usize > self.items.len() {
+            return Err(format!("não existe o objeto {n}; há {} objeto(s) (números de 1 a {})", self.items.len(), self.items.len()));
+        }
+        Ok(n as usize - 1)
+    }
+
+    fn bbox_of(&self, idx: &[usize]) -> BBox {
+        let mut b = BBox::empty();
+        for &i in idx {
+            b.union(&self.items[i].bbox());
+        }
+        b
+    }
+
+    fn transform(&mut self, idx: &[usize], t: &Affine) {
+        for &i in idx {
+            self.items[i].transform(t);
+        }
+    }
+
+    fn add(&mut self, new: Vec<Item>) -> Result<Vec<usize>, String> {
+        if self.items.len() + new.len() > MAX_ITEMS {
+            return Err(format!("limite de {MAX_ITEMS} objetos por desenho"));
+        }
+        let start = self.items.len();
+        self.items.extend(new);
+        Ok((start + 1..=self.items.len()).collect())
+    }
+
+    fn next_group(&self) -> u32 {
+        self.items.iter().filter_map(|i| i.group).max().unwrap_or(0) + 1
+    }
+
+    fn summary_line(&self, nums: &[usize]) -> String {
+        let list: Vec<String> = nums.iter().map(|n| format!("{n} ({})", self.items[n - 1].name)).collect();
+        format!("Objeto(s) criado(s): {}. O desenho tem {} objeto(s).", list.join(", "), self.items.len())
+    }
+
+    fn fits(&self, b: &BBox) -> bool {
+        let (hw, hh) = (self.hoop.w / 2.0 + 0.01, self.hoop.h / 2.0 + 0.01);
+        !b.is_valid() || (b.min.x >= -hw && b.max.x <= hw && b.min.y >= -hh && b.max.y <= hh)
+    }
+
+    // ------------------------------------------------------------ document tools
+
+    fn t_new(&mut self, a: &Value) -> R {
+        let w = num(a, "largura_bastidor")?.unwrap_or(130.0);
+        let h = num(a, "altura_bastidor")?.unwrap_or(180.0);
+        if !(30.0..=500.0).contains(&w) || !(30.0..=500.0).contains(&h) {
+            return Err("o bastidor deve ter de 30 a 500 mm de cada lado".into());
+        }
+        self.checkpoint();
+        self.items.clear();
+        self.hoop = Hoop { w, h };
+        self.name = string(a, "nome").unwrap_or_else(|| "Sem título".into());
+        Ok(vec![text_content(format!(
+            "Novo desenho \"{}\" num bastidor de {w} × {h} mm. Coordenadas em mm, com (0, 0) no centro do bastidor: x de {} a {}, y de {} a {} (y cresce para baixo).",
+            self.name,
+            -w / 2.0,
+            w / 2.0,
+            -h / 2.0,
+            h / 2.0
+        ))])
+    }
+
+    fn t_open(&mut self, a: &Value) -> R {
+        let path = resolve(&string(a, "caminho").ok_or("informe 'caminho'")?);
+        let add = boolean(a, "adicionar").unwrap_or(false);
+        let data = std::fs::read(&path).map_err(|e| format!("não foi possível ler {}: {e}", path.display()))?;
+        let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+        let name = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "importado".into());
+        let mut hoop = None;
+        let new: Vec<Item> = match ext.as_str() {
+            "pes" | "pec" => {
+                let l = pes::read_pes(&data)?;
+                let gid = if add { self.next_group() } else { 1 };
+                let multi = l.runs.len() > 1;
+                l.runs
+                    .into_iter()
+                    .enumerate()
+                    .map(|(k, r)| {
+                        let label = if multi { format!("{name} {} ({})", k + 1, threads::name(r.color)) } else { name.clone() };
+                        let mut it = Item::stitches(label, vec![r]);
+                        it.group = multi.then_some(gid);
+                        it
+                    })
+                    .collect()
+            }
+            "svg" => {
+                let mut items = svgimp::import(&data)?;
+                fit_into(&mut items, self.hoop);
+                items
+            }
+            "png" | "jpg" | "jpeg" => {
+                let img = image::load_from_memory(&data).map_err(|e| e.to_string())?.to_rgba8();
+                let mut o = trace::TraceOpts::default();
+                let aspect = img.height() as f64 / img.width().max(1) as f64;
+                o.width_mm = num(a, "largura_mm")?.unwrap_or((self.hoop.w * 0.8).min(self.hoop.h * 0.8 / aspect.max(0.01)).round());
+                if let Some(c) = num(a, "cores")? {
+                    o.colors = (c as usize).clamp(1, 12);
+                }
+                let mut items = trace::trace(&img, &o);
+                fit_into(&mut items, self.hoop);
+                items
+            }
+            "bordado" | "json" => {
+                let p: Project = serde_json::from_slice(&data).map_err(|e| format!("projeto inválido: {e}"))?;
+                hoop = Some(p.hoop);
+                p.items
+            }
+            _ => return Err("tipo de arquivo não suportado (use .pes, .svg, .png, .jpg ou .bordado)".into()),
+        };
+        if new.is_empty() {
+            return Err("o arquivo não tem nada para bordar".into());
+        }
+        self.checkpoint();
+        if !add {
+            self.items.clear();
+            self.name = name;
+            if let Some(h) = hoop {
+                self.hoop = h;
+            }
+        }
+        let mut new = new;
+        for it in &mut new {
+            it.touch();
+        }
+        let nums = self.add(new)?;
+        Ok(vec![text_content(format!("{} aberto. {}", path.display(), self.summary_line(&nums)))])
+    }
+
+    fn t_list(&mut self) -> R {
+        let list: Vec<Value> = self
+            .items
+            .iter()
+            .enumerate()
+            .map(|(i, it)| {
+                let b = it.bbox();
+                let cores: Vec<Value> = it.colors().iter().map(|&c| json!({"codigo": c, "nome": threads::name(c)})).collect();
+                let mut o = json!({
+                    "numero": i + 1,
+                    "nome": it.name,
+                    "centro_mm": [round1(b.center().x), round1(b.center().y)],
+                    "tamanho_mm": [round1(b.w()), round1(b.h())],
+                    "cores": cores,
+                });
+                if let Some(g) = it.group {
+                    o["grupo"] = json!(g);
+                }
+                if !it.visible {
+                    o["visivel"] = json!(false);
+                }
+                if it.locked {
+                    o["travado"] = json!(true);
+                }
+                match &it.body {
+                    Body::Shape(s) => {
+                        o["tipo"] = json!("forma");
+                        o["costura"] = sew_json(&s.sew, s.is_closed());
+                        if let Some(prm) = s.live_param() {
+                            o["medidas"] = match prm.prim {
+                                Prim::RoundRect { w, h, r } => json!({"forma": "retangulo", "largura": round1(w), "altura": round1(h), "raio_canto": round1(r)}),
+                                Prim::Arc { rx, ry, start, end, kind } => json!({"forma": kind.label().to_lowercase(), "largura": round1(rx * 2.0), "altura": round1(ry * 2.0), "angulo_inicial": round1(start), "angulo_final": round1(end)}),
+                            };
+                        }
+                        if !s.guides.is_empty() {
+                            o["linhas_orientacao"] = json!(s.guides.iter().map(|g| [round1(g[0].x), round1(g[0].y), round1(g[1].x), round1(g[1].y)]).collect::<Vec<_>>());
+                        }
+                    }
+                    Body::Stitches(r) => {
+                        o["tipo"] = json!("pontos");
+                        o["pontos"] = json!(r.iter().map(|r| r.segs.iter().map(|s| s.len()).sum::<usize>()).sum::<usize>());
+                    }
+                }
+                o
+            })
+            .collect();
+        let head = format!("Bastidor {} × {} mm; {} objeto(s), na ordem de costura.", self.hoop.w, self.hoop.h, self.items.len());
+        Ok(vec![text_content(format!("{head}\n{}", serde_json::to_string_pretty(&list).unwrap_or_default()))])
+    }
+
+    fn t_delete(&mut self, a: &Value) -> R {
+        let mut idx = self.targets(a, false)?;
+        self.checkpoint();
+        idx.sort_unstable_by(|a, b| b.cmp(a));
+        for i in &idx {
+            self.items.remove(*i);
+        }
+        Ok(vec![text_content(format!("{} objeto(s) excluído(s); restam {}. Os números dos objetos seguintes mudaram.", idx.len(), self.items.len()))])
+    }
+
+    fn t_move(&mut self, a: &Value) -> R {
+        let idx = self.targets(a, false)?;
+        let b = self.bbox_of(&idx);
+        let (dx, dy) = match (num(a, "centro_x")?, num(a, "centro_y")?) {
+            (None, None) => (num(a, "dx")?.unwrap_or(0.0), num(a, "dy")?.unwrap_or(0.0)),
+            (cx, cy) => (cx.map_or(0.0, |x| x - b.center().x), cy.map_or(0.0, |y| y - b.center().y)),
+        };
+        self.checkpoint();
+        self.transform(&idx, &Affine::translate(dx, dy));
+        Ok(vec![text_content(format!("{} objeto(s) movido(s) {:.1} mm em x e {:.1} mm em y.", idx.len(), dx, dy))])
+    }
+
+    fn t_rotate(&mut self, a: &Value) -> R {
+        let idx = self.targets(a, false)?;
+        let deg = num(a, "graus")?.ok_or("informe 'graus'")?;
+        let c = self.bbox_of(&idx).center();
+        let c = p(num(a, "centro_x")?.unwrap_or(c.x), num(a, "centro_y")?.unwrap_or(c.y));
+        self.checkpoint();
+        self.transform(&idx, &Affine::rotate_about(c, deg.to_radians()));
+        Ok(vec![text_content(format!("{} objeto(s) girado(s) {deg}° (horário) em torno de ({:.1}, {:.1}).", idx.len(), c.x, c.y))])
+    }
+
+    fn t_resize(&mut self, a: &Value) -> R {
+        let idx = self.targets(a, false)?;
+        let b = self.bbox_of(&idx);
+        if !b.is_valid() {
+            return Err("os objetos não têm tamanho".into());
+        }
+        let keep = boolean(a, "manter_proporcao").unwrap_or(true);
+        let (mut sx, mut sy) = match num(a, "escala")? {
+            Some(s) => (s, s),
+            None => (1.0, 1.0),
+        };
+        if let Some(w) = num(a, "largura")? {
+            sx = w / b.w().max(0.01);
+            if keep {
+                sy = sx;
+            }
+        }
+        if let Some(h) = num(a, "altura")? {
+            sy = h / b.h().max(0.01);
+            if keep && num(a, "largura")?.is_none() {
+                sx = sy;
+            }
+        }
+        if !(0.01..=100.0).contains(&sx) || !(0.01..=100.0).contains(&sy) {
+            return Err("escala fora do limite (0,01 a 100)".into());
+        }
+        self.checkpoint();
+        self.transform(&idx, &Affine::scale_about(b.center(), sx, sy));
+        let nb = self.bbox_of(&idx);
+        Ok(vec![text_content(format!("Novo tamanho: {:.1} × {:.1} mm.", nb.w(), nb.h()))])
+    }
+
+    fn t_mirror(&mut self, a: &Value) -> R {
+        let idx = self.targets(a, false)?;
+        let c = self.bbox_of(&idx).center();
+        let (sx, sy) = match string(a, "eixo").as_deref() {
+            Some("vertical") => (1.0, -1.0),
+            Some("horizontal") | None => (-1.0, 1.0),
+            Some(o) => return Err(format!("eixo \"{o}\" desconhecido: use \"horizontal\" (troca esquerda e direita) ou \"vertical\" (troca cima e baixo)")),
+        };
+        self.checkpoint();
+        self.transform(&idx, &Affine::scale_about(c, sx, sy));
+        Ok(vec![text_content(format!("{} objeto(s) espelhado(s).", idx.len()))])
+    }
+
+    fn t_save(&mut self, a: &Value) -> R {
+        let path = out_path(a, "bordado")?;
+        let p = Project { format: "bordado-1".into(), hoop: self.hoop, items: self.items.clone() };
+        let data = serde_json::to_vec_pretty(&p).map_err(|e| e.to_string())?;
+        std::fs::write(&path, data).map_err(|e| format!("não foi possível gravar {}: {e}", path.display()))?;
+        Ok(vec![text_content(format!("Projeto salvo em {} (abre no OpenStitch para continuar editando).", path.display()))])
+    }
+
+    fn t_export(&mut self, a: &Value) -> R {
+        if self.items.is_empty() {
+            return Err("o desenho está vazio".into());
+        }
+        let path = out_path(a, "pes")?;
+        let runs = self.runs();
+        let st = stitch::stats(&runs);
+        if st.stitches == 0 {
+            return Err("o desenho não gerou pontos (verifique a costura dos objetos)".into());
+        }
+        let name = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| self.name.clone());
+        std::fs::write(&path, pes::write_pes(&runs, &name)).map_err(|e| format!("não foi possível gravar {}: {e}", path.display()))?;
+        let mut msg = format!("PES gravado em {}: {} pontos, {} cor(es), {:.1} × {:.1} mm.", path.display(), st.stitches, st.colors, st.bbox.w(), st.bbox.h());
+        if !self.fits(&st.bbox) {
+            msg.push_str(&format!(" Atenção: o desenho passa do bastidor de {} × {} mm.", self.hoop.w, self.hoop.h));
+        }
+        Ok(vec![text_content(msg)])
+    }
+
+    fn t_stats(&mut self) -> R {
+        let runs = self.runs();
+        let st = stitch::stats(&runs);
+        let minutes = st.stitches as f64 / 600.0 + st.colors.saturating_sub(1) as f64 * 0.5;
+        let cores: Vec<Value> = runs.iter().enumerate().map(|(k, r)| json!({"ordem": k + 1, "codigo": r.color, "nome": threads::name(r.color), "pontos": r.segs.iter().map(|s| s.len()).sum::<usize>()})).collect();
+        let v = json!({
+            "pontos": st.stitches,
+            "blocos_de_cor": st.colors,
+            "trocas_de_linha": st.colors.saturating_sub(1),
+            "cortes": st.jumps,
+            "tamanho_mm": if st.bbox.is_valid() { json!([round1(st.bbox.w()), round1(st.bbox.h())]) } else { json!([0, 0]) },
+            "area_mm": if st.bbox.is_valid() { json!({"x_min": round1(st.bbox.min.x), "x_max": round1(st.bbox.max.x), "y_min": round1(st.bbox.min.y), "y_max": round1(st.bbox.max.y)}) } else { json!(null) },
+            "bastidor_mm": [self.hoop.w, self.hoop.h],
+            "cabe_no_bastidor": self.fits(&st.bbox),
+            "tempo_estimado_min": minutes.ceil(),
+            "cores_em_ordem": cores,
+        });
+        Ok(vec![text_content(serde_json::to_string_pretty(&v).unwrap_or_default())])
+    }
+
+    fn t_preview(&mut self, a: &Value) -> R {
+        let width = num(a, "largura_px")?.unwrap_or(800.0).clamp(200.0, 2000.0) as u32;
+        let realistic = boolean(a, "realista").unwrap_or(true);
+        let runs = self.runs();
+        let st = stitch::stats(&runs);
+        let hoop_area = BBox { min: p(-self.hoop.w / 2.0 - 5.0, -self.hoop.h / 2.0 - 5.0), max: p(self.hoop.w / 2.0 + 5.0, self.hoop.h / 2.0 + 5.0) };
+        let area = match string(a, "area").as_deref() {
+            Some("bastidor") => hoop_area,
+            _ if st.bbox.is_valid() => {
+                let m = (st.bbox.w().max(st.bbox.h()) * 0.06).max(2.0);
+                BBox { min: st.bbox.min - p(m, m), max: st.bbox.max + p(m, m) }
+            }
+            _ => hoop_area,
+        };
+        let img = render::render(&runs, &render::View { area, width_px: width, realistic, hoop: Some((self.hoop.w, self.hoop.h)) });
+        let png = render::png(&img);
+        let mut note = format!("Prévia {}×{} px: {} pontos, {} cor(es), {:.1} × {:.1} mm.", img.width(), img.height(), st.stitches, st.colors, st.bbox.w().max(0.0), st.bbox.h().max(0.0));
+        if string(a, "salvar_em").is_some() {
+            let path = out_path_key(a, "salvar_em", "png")?;
+            std::fs::write(&path, &png).map_err(|e| format!("não foi possível gravar {}: {e}", path.display()))?;
+            note.push_str(&format!(" Imagem gravada em {}.", path.display()));
+        }
+        Ok(vec![json!({"type": "image", "data": base64(&png), "mimeType": "image/png"}), text_content(note)])
+    }
+
+    fn t_undo(&mut self) -> R {
+        match self.undo.pop() {
+            Some(prev) => {
+                self.items = prev;
+                for it in &mut self.items {
+                    it.touch();
+                }
+                Ok(vec![text_content(format!("Desfeito. O desenho tem {} objeto(s).", self.items.len()))])
+            }
+            None => Err("nada para desfazer".into()),
+        }
+    }
+
+    // ------------------------------------------------------------ creation tools
+
+    fn t_svg(&mut self, a: &Value) -> R {
+        let svg = string(a, "svg").ok_or("informe 'svg' (o texto do desenho SVG)")?;
+        if svg.len() > MAX_SVG_BYTES {
+            return Err(format!("SVG grande demais (máximo {} KB)", MAX_SVG_BYTES / 1000));
+        }
+        let mut items = svgimp::import(svg.as_bytes())?;
+        let mut b = BBox::empty();
+        for it in &items {
+            b.union(&it.bbox());
+        }
+        if let Some(w) = num(a, "largura_mm")? {
+            if w <= 0.0 || w > 1000.0 {
+                return Err("'largura_mm' deve ficar entre 0 e 1000".into());
+            }
+            let s = w / b.w().max(0.01);
+            for it in &mut items {
+                it.transform(&Affine::scale_about(b.center(), s, s));
+            }
+        }
+        let mut b = BBox::empty();
+        for it in &items {
+            b.union(&it.bbox());
+        }
+        let (cx, cy) = (num(a, "centro_x")?, num(a, "centro_y")?);
+        if cx.is_some() || cy.is_some() {
+            let t = Affine::translate(cx.map_or(0.0, |x| x - b.center().x), cy.map_or(0.0, |y| y - b.center().y));
+            for it in &mut items {
+                it.transform(&t);
+            }
+        }
+        let prefix = string(a, "nome");
+        let mut notes = Vec::new();
+        if let Some(c) = a.get("costura").filter(|c| c.is_object()) {
+            for it in &mut items {
+                if let Body::Shape(sh) = &mut it.body {
+                    notes.extend(apply_sewing(sh, c)?);
+                }
+            }
+        }
+        if let Some(pfx) = &prefix {
+            let n = items.len();
+            for (k, it) in items.iter_mut().enumerate() {
+                it.name = if n > 1 { format!("{pfx} {}", k + 1) } else { pfx.clone() };
+            }
+        }
+        if boolean(a, "agrupar").unwrap_or(false) && items.len() > 1 {
+            let g = self.next_group();
+            for it in &mut items {
+                it.group = Some(g);
+            }
+        }
+        self.checkpoint();
+        let nums = self.add(items)?;
+        let mut msg = self.summary_line(&nums);
+        let nb = self.bbox_of(&nums.iter().map(|n| n - 1).collect::<Vec<_>>());
+        msg.push_str(&format!(" Área ocupada: x {:.1} a {:.1}, y {:.1} a {:.1} mm.", nb.min.x, nb.max.x, nb.min.y, nb.max.y));
+        if !self.fits(&nb) {
+            msg.push_str(" Atenção: passa do bastidor.");
+        }
+        for n in dedup(notes) {
+            msg.push_str(&format!(" {n}"));
+        }
+        Ok(vec![text_content(msg)])
+    }
+
+    fn t_list_library(&mut self, a: &Value) -> R {
+        let lib = shapelib::Library::load();
+        let cat = string(a, "categoria").map(|c| shapelib::fold(&c));
+        let cats = lib.categories();
+        if let Some(c) = &cat {
+            if !cats.iter().any(|x| &x.0 == c || shapelib::fold(&x.1) == *c) {
+                return Err(format!("categoria \"{c}\" não existe; há: {}", cats.iter().map(|x| x.0.as_str()).collect::<Vec<_>>().join(", ")));
+            }
+        }
+        let cat = cat.map(|c| cats.iter().find(|x| x.0 == c || shapelib::fold(&x.1) == c).map(|x| x.0.clone()).unwrap_or(c));
+        let found = lib.search(cat.as_deref(), &string(a, "busca").unwrap_or_default());
+        let mut by_cat: Vec<Value> = Vec::new();
+        for (k, label) in &cats {
+            let list: Vec<Value> = found
+                .iter()
+                .map(|&i| &lib.entries[i])
+                .filter(|e| &e.cat == k)
+                .map(|e| {
+                    let mut o = json!({"nome": e.key, "titulo": e.label});
+                    if e.items.len() > 1 {
+                        o["pecas"] = json!(e.items.len());
+                    }
+                    if e.file.is_some() {
+                        o["sua"] = json!(true);
+                    }
+                    o
+                })
+                .collect();
+            if !list.is_empty() {
+                by_cat.push(json!({"categoria": k, "titulo": label, "formas": list}));
+            }
+        }
+        let out = json!({
+            "total": found.len(),
+            "categorias": by_cat,
+            "pasta_do_usuario": lib.user_dir.as_ref().map(|d| d.display().to_string()),
+            "uso": "adicionar_forma com tipo = o nome (ou categoria/nome). Tamanho padrão: lado maior 40 mm; 'largura' ou 'altura' sozinhas mantêm a proporção.",
+            "problemas": lib.problems,
+        });
+        Ok(vec![text_content(serde_json::to_string_pretty(&out).unwrap_or_default())])
+    }
+
+    /// adicionar_forma with a shape of the library.
+    fn t_library_shape(&mut self, a: &Value, name: &str) -> R {
+        let lib = shapelib::Library::load();
+        let Some(e) = lib.find(name) else {
+            let like: Vec<String> = lib.search(None, name).into_iter().take(8).map(|i| lib.entries[i].key.clone()).collect();
+            let mut msg = format!("tipo \"{name}\" desconhecido: use retangulo, elipse, circulo, arco, leque, corda, poligono, estrela, linha, curva ou o nome de uma forma da biblioteca (veja listar_formas)");
+            if !like.is_empty() {
+                msg.push_str(&format!(". Parecidas: {}", like.join(", ")));
+            }
+            return Err(msg);
+        };
+        let x = num(a, "x")?.unwrap_or(0.0);
+        let y = num(a, "y")?.unwrap_or(0.0);
+        let w = num(a, "largura")?;
+        let h = num(a, "altura")?;
+        let rot = num(a, "rotacao")?.unwrap_or(0.0);
+        if w.is_some_and(|v| v <= 0.0 || v > 1000.0) || h.is_some_and(|v| v <= 0.0 || v > 1000.0) {
+            return Err("'largura' e 'altura' devem ficar entre 0 e 1000 mm".into());
+        }
+        let mut b = BBox::empty();
+        e.items.iter().for_each(|i| b.union(&i.bbox()));
+        let aspect = b.h() / b.w().max(1e-6);
+        let wh = match (w, h) {
+            (Some(w), Some(h)) => Some((w, h)),
+            (Some(w), None) => Some((w, w * aspect)),
+            (None, Some(h)) => Some((h / aspect.max(1e-6), h)),
+            (None, None) => None,
+        };
+        let c = p(x, y);
+        let mut items = e.place(c, shapelib::DEFAULT_SIZE_MM, wh);
+        let mut notes = Vec::new();
+        let t = Affine::rotate_about(c, rot.to_radians());
+        let many = items.len() > 1;
+        let custom = string(a, "nome");
+        for (k, it) in items.iter_mut().enumerate() {
+            if rot != 0.0 {
+                it.transform(&t);
+            }
+            if let Body::Shape(sh) = &mut it.body {
+                notes.extend(apply_sewing(sh, a)?);
+            }
+            if let Some(n) = &custom {
+                it.name = if many { format!("{n} {}", k + 1) } else { n.clone() };
+            }
+        }
+        if many {
+            let g = self.next_group();
+            for it in &mut items {
+                it.group = Some(g);
+            }
+        }
+        let label = e.label.clone();
+        self.checkpoint();
+        let nums = self.add(items)?;
+        let mut msg = self.summary_line(&nums);
+        if many {
+            msg.push_str(&format!(" \"{label}\" tem {} peças, agrupadas.", nums.len()));
+        }
+        let nb = self.bbox_of(&nums.iter().map(|n| n - 1).collect::<Vec<_>>());
+        msg.push_str(&format!(" Tamanho {:.1} × {:.1} mm.", nb.w(), nb.h()));
+        if !self.fits(&nb) {
+            msg.push_str(" Atenção: passa do bastidor.");
+        }
+        for n in dedup(notes) {
+            msg.push_str(&format!(" {n}"));
+        }
+        Ok(vec![text_content(msg)])
+    }
+
+    fn t_shape(&mut self, a: &Value) -> R {
+        let kind = string(a, "tipo").ok_or("informe 'tipo': retangulo, elipse, poligono, estrela, linha, curva ou o nome de uma forma da biblioteca (listar_formas)")?;
+        const KINDS: [&str; 10] = ["retangulo", "elipse", "circulo", "arco", "leque", "corda", "poligono", "estrela", "linha", "curva"];
+        if !KINDS.contains(&kind.as_str()) {
+            return self.t_library_shape(a, &kind);
+        }
+        let x = num(a, "x")?.unwrap_or(0.0);
+        let y = num(a, "y")?.unwrap_or(0.0);
+        let w = num(a, "largura")?.unwrap_or(20.0);
+        let h = num(a, "altura")?.unwrap_or(w);
+        let rot = num(a, "rotacao")?.unwrap_or(0.0);
+        if w <= 0.0 || h <= 0.0 || w > 1000.0 || h > 1000.0 {
+            return Err("'largura' e 'altura' devem ficar entre 0 e 1000 mm".into());
+        }
+        let c = p(x, y);
+        let pts = || -> Result<Vec<P>, String> {
+            let list = a.get("pontos").and_then(|v| v.as_array()).ok_or("informe 'pontos': [[x, y], [x, y], ...] em mm")?;
+            if list.len() > MAX_POINTS {
+                return Err(format!("no máximo {MAX_POINTS} pontos"));
+            }
+            list.iter()
+                .map(|q| {
+                    let q = q.as_array().filter(|q| q.len() == 2).ok_or("cada ponto deve ser [x, y]")?;
+                    Ok(p(q[0].as_f64().ok_or("coordenada não numérica")?, q[1].as_f64().ok_or("coordenada não numérica")?))
+                })
+                .collect()
+        };
+        let smooth = boolean(a, "suave").unwrap_or(kind == "curva");
+        // rectangles and arcs keep their measures, so editar_forma can change them later
+        let mut param: Option<Param> = None;
+        let (path, default_name) = match kind.as_str() {
+            "retangulo" => {
+                let r = num(a, "raio_canto")?.unwrap_or(0.0);
+                if r < 0.0 {
+                    return Err("'raio_canto' não pode ser negativo".into());
+                }
+                let r = r.min(w.min(h) / 2.0);
+                let prm = Param::new(Prim::RoundRect { w, h, r }, c);
+                param = Some(prm);
+                (prm.build(), if r > 0.0 { "Retângulo arredondado" } else { "Retângulo" })
+            }
+            "arco" | "leque" | "corda" => {
+                let k = ArcKind::parse(&kind).unwrap_or(ArcKind::Fan);
+                let start = num(a, "angulo_inicial")?.unwrap_or(180.0);
+                let end = num(a, "angulo_final")?.unwrap_or(0.0);
+                let prm = Param::new(Prim::Arc { rx: w / 2.0, ry: h / 2.0, start, end, kind: k }, c);
+                param = Some(prm);
+                (prm.build(), k.label())
+            }
+            "elipse" | "circulo" => (ellipse_path(c, w / 2.0, h / 2.0), "Elipse"),
+            "estrela" => {
+                let n = num(a, "pontas")?.unwrap_or(5.0).clamp(3.0, 40.0) as usize;
+                let inner = num(a, "raio_interno")?.unwrap_or(0.45).clamp(0.05, 0.95);
+                let v: Vec<P> = (0..2 * n)
+                    .map(|k| {
+                        let t = -std::f64::consts::FRAC_PI_2 + k as f64 * std::f64::consts::PI / n as f64;
+                        let r = if k % 2 == 0 { 1.0 } else { inner };
+                        c + p(t.cos() * w / 2.0 * r, t.sin() * h / 2.0 * r)
+                    })
+                    .collect();
+                (SubPath { nodes: v.into_iter().map(Node::corner).collect(), closed: true }, "Estrela")
+            }
+            "poligono" => {
+                let v = pts()?;
+                if v.len() < 3 {
+                    return Err("um polígono precisa de pelo menos 3 pontos".into());
+                }
+                (through(&v, true, smooth), "Polígono")
+            }
+            "linha" | "curva" => {
+                let v = pts()?;
+                if v.len() < 2 {
+                    return Err("uma linha precisa de pelo menos 2 pontos".into());
+                }
+                let closed = boolean(a, "fechado").unwrap_or(false);
+                (through(&v, closed, smooth), if kind == "linha" { "Linha" } else { "Curva" })
+            }
+            o => return Err(format!("tipo \"{o}\" desconhecido: use retangulo, elipse, arco, leque, corda, poligono, estrela, linha ou curva")),
+        };
+        let mut path = path;
+        if rot != 0.0 {
+            let ctr = if matches!(kind.as_str(), "retangulo" | "elipse" | "circulo" | "estrela" | "arco" | "leque" | "corda") { c } else { centroid(&path) };
+            let t = Affine::rotate_about(ctr, rot.to_radians());
+            path.transform(&t);
+            if let Some(prm) = &mut param {
+                prm.place = prm.place.then(&t);
+            }
+        }
+        let closed = path.closed;
+        let mut sew = Sewing::default();
+        if closed {
+            sew.line = LineKind::None;
+            sew.dir_mode = DirMode::Auto;
+        } else {
+            sew.fill = FillKind::None;
+        }
+        let mut sh = Shape::new(vec![path], sew);
+        sh.param = param;
+        let notes = apply_sewing(&mut sh, a)?;
+        let name = string(a, "nome").unwrap_or_else(|| format!("{default_name} {}", self.items.len() + 1));
+        self.checkpoint();
+        let nums = self.add(vec![Item::shape(name, sh)])?;
+        let mut msg = self.summary_line(&nums);
+        let b = self.items[nums[0] - 1].bbox();
+        if !self.fits(&b) {
+            msg.push_str(" Atenção: passa do bastidor.");
+        }
+        for n in notes {
+            msg.push_str(&format!(" {n}"));
+        }
+        Ok(vec![text_content(msg)])
+    }
+
+    fn t_text(&mut self, a: &Value) -> R {
+        let txt = string(a, "texto").ok_or("informe 'texto'")?;
+        if txt.trim().is_empty() || txt.chars().count() > MAX_TEXT {
+            return Err(format!("o texto deve ter de 1 a {MAX_TEXT} caracteres"));
+        }
+        let size = num(a, "tamanho_mm")?.unwrap_or(10.0);
+        if !(2.0..=300.0).contains(&size) {
+            return Err("'tamanho_mm' (altura das maiúsculas) deve ficar entre 2 e 300".into());
+        }
+        let fonts = text::find_fonts();
+        let font = match string(a, "fonte") {
+            Some(f) => {
+                let f = f.to_lowercase();
+                fonts.iter().find(|p| p.file_stem().map_or(false, |s| s.to_string_lossy().to_lowercase().contains(&f))).cloned().ok_or(format!("fonte \"{f}\" não encontrada neste computador"))?
+            }
+            None => ["notosans-bold", "dejavusans-bold", "liberationsans-bold", "bold", ""]
+                .iter()
+                .find_map(|want| fonts.iter().find(|p| p.file_stem().map_or(false, |s| s.to_string_lossy().to_lowercase().contains(want))).cloned())
+                .ok_or("nenhuma fonte encontrada neste computador")?,
+        };
+        let at = p(num(a, "x")?.unwrap_or(0.0), num(a, "y")?.unwrap_or(0.0));
+        let spacing = num(a, "espacamento")?.unwrap_or(0.0);
+        let shapes = text::text_shapes(&font, &txt, size, spacing, at)?;
+        if shapes.is_empty() {
+            return Err("a fonte não tem esses caracteres".into());
+        }
+        let mut notes = Vec::new();
+        let g = self.next_group();
+        let mut items = Vec::new();
+        for (name, mut sh) in shapes {
+            notes.extend(apply_sewing(&mut sh, a)?);
+            let mut it = Item::shape(name, sh);
+            it.group = Some(g);
+            items.push(it);
+        }
+        self.checkpoint();
+        let nums = self.add(items)?;
+        let b = self.bbox_of(&nums.iter().map(|n| n - 1).collect::<Vec<_>>());
+        let mut msg = format!(
+            "Texto criado com a fonte {}: objetos {} a {} (agrupados), {:.1} × {:.1} mm.",
+            font.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default(),
+            nums[0],
+            nums[nums.len() - 1],
+            b.w(),
+            b.h()
+        );
+        if !self.fits(&b) {
+            msg.push_str(" Atenção: passa do bastidor.");
+        }
+        for n in dedup(notes) {
+            msg.push_str(&format!(" {n}"));
+        }
+        Ok(vec![text_content(msg)])
+    }
+
+    fn t_sewing(&mut self, a: &Value) -> R {
+        let idx = self.targets(a, false)?;
+        let mut work: Vec<(usize, Shape)> = Vec::new();
+        for &i in &idx {
+            match &self.items[i].body {
+                Body::Shape(sh) => work.push((i, sh.clone())),
+                Body::Stitches(_) => return Err(format!("o objeto {} é um bordado pronto (pontos); só a cor dele pode mudar (definir_cor)", i + 1)),
+            }
+        }
+        let mut notes = Vec::new();
+        for (_, sh) in &mut work {
+            notes.extend(apply_sewing(sh, a)?);
+        }
+        self.checkpoint();
+        for (i, sh) in work {
+            self.items[i].body = Body::Shape(sh);
+            self.items[i].touch();
+        }
+        let mut msg = format!("Costura atualizada em {} objeto(s).", idx.len());
+        for n in dedup(notes) {
+            msg.push_str(&format!(" {n}"));
+        }
+        Ok(vec![text_content(msg)])
+    }
+
+    fn t_color(&mut self, a: &Value) -> R {
+        let idx = self.targets(a, false)?;
+        let c = color(a.get("cor").ok_or("informe 'cor' (código 1-64, \"#rrggbb\" ou nome da linha)")?)?;
+        let which = string(a, "alvo").unwrap_or_else(|| "auto".into());
+        self.checkpoint();
+        for &i in &idx {
+            match &mut self.items[i].body {
+                Body::Shape(sh) => {
+                    let fill_on = sh.sew.fill != FillKind::None && sh.is_closed();
+                    match which.as_str() {
+                        "preenchimento" => sh.sew.fill_color = c,
+                        "linha" | "contorno" => sh.sew.line_color = c,
+                        "ambos" => {
+                            sh.sew.fill_color = c;
+                            sh.sew.line_color = c;
+                        }
+                        _ if fill_on => sh.sew.fill_color = c,
+                        _ => sh.sew.line_color = c,
+                    }
+                }
+                Body::Stitches(runs) => {
+                    for r in runs {
+                        r.color = c;
+                    }
+                }
+            }
+            self.items[i].touch();
+        }
+        Ok(vec![text_content(format!("Cor {c:03} ({}) aplicada a {} objeto(s).", threads::name(c), idx.len()))])
+    }
+
+    fn t_cut(&mut self, a: &Value) -> R {
+        let targets = self.targets(a, false)?;
+        let cutters = match a.get("por") {
+            None | Some(Value::Null) => None,
+            Some(_) => Some(self.targets(&json!({"objetos": a["por"]}), false)?),
+        };
+        let overlap = num(a, "sobreposicao")?.unwrap_or(crate::boolean::DEFAULT_OVERLAP);
+        if !(0.0..=5.0).contains(&overlap) {
+            return Err("'sobreposicao' deve ficar entre 0 e 5 mm".into());
+        }
+        let before = self.items.clone();
+        let (changed, covered) = crate::boolean::cut_items(&mut self.items, &targets, cutters.as_deref(), overlap);
+        if changed.is_empty() {
+            let why = if covered.is_empty() {
+                "nenhum objeto informado tem peças costuradas depois dele por cima (só objetos depois na ordem de costura recortam; formas abertas e bordados prontos não entram)"
+            } else {
+                "os objetos estão totalmente cobertos; exclua-os em vez de recortar"
+            };
+            return Err(format!("nada foi recortado: {why}"));
+        }
+        let after = std::mem::replace(&mut self.items, before);
+        self.checkpoint();
+        self.items = after;
+        let list = |v: &[usize]| v.iter().map(|i| (i + 1).to_string()).collect::<Vec<_>>().join(", ");
+        let mut msg = format!("Recortado(s): {} (ficou {overlap:.1} mm por baixo das peças de cima). Os números não mudaram.", list(&changed));
+        if !covered.is_empty() {
+            msg.push_str(&format!(" Totalmente cobertos (não mexidos; pode excluir): {}.", list(&covered)));
+        }
+        Ok(vec![text_content(msg)])
+    }
+
+    /// Run an editing operation with one undo step; nothing changes on error.
+    fn op(&mut self, f: impl FnOnce(&mut Vec<Item>) -> Result<String, String>) -> R {
+        let before = self.items.clone();
+        match f(&mut self.items) {
+            Ok(msg) => {
+                if self.items.len() > MAX_ITEMS {
+                    self.items = before;
+                    return Err(format!("limite de {MAX_ITEMS} objetos por desenho"));
+                }
+                let after = std::mem::replace(&mut self.items, before);
+                self.checkpoint();
+                self.items = after;
+                Ok(vec![text_content(msg)])
+            }
+            Err(e) => {
+                self.items = before;
+                Err(e)
+            }
+        }
+    }
+
+    fn t_lock(&mut self, a: &Value) -> R {
+        let on = boolean(a, "travar").unwrap_or(true);
+        // unlocking "todos" must reach the locked ones too
+        let idx = match a.get("objetos") {
+            Some(Value::String(s)) if s == "todos" => (0..self.items.len()).collect(),
+            _ => self.targets(a, false)?,
+        };
+        self.op(|items| {
+            let n = crate::ops::set_locked(items, &idx, on);
+            Ok(if on {
+                format!("{n} objeto(s) travado(s): na janela não podem ser escolhidos nem movidos, e \"todos\" deixa-os de fora. Os números não mudaram.")
+            } else {
+                format!("{n} objeto(s) destravado(s).")
+            })
+        })
+    }
+
+    fn t_edit_shape(&mut self, a: &Value) -> R {
+        let idx = self.targets(a, false)?;
+        let r = num(a, "raio_canto")?;
+        let start = num(a, "angulo_inicial")?;
+        let end = num(a, "angulo_final")?;
+        let kind = match string(a, "tipo_arco") {
+            Some(s) => Some(ArcKind::parse(&s).ok_or("'tipo_arco' deve ser arco, leque ou corda")?),
+            None => None,
+        };
+        if r.is_none() && start.is_none() && end.is_none() && kind.is_none() {
+            return Err("informe pelo menos uma medida: raio_canto, angulo_inicial, angulo_final ou tipo_arco".into());
+        }
+        if r.is_some_and(|r| r < 0.0) {
+            return Err("'raio_canto' não pode ser negativo".into());
+        }
+        self.op(|items| {
+            let mut done = Vec::new();
+            for &i in &idx {
+                let n = i + 1;
+                let Body::Shape(sh) = &mut items[i].body else {
+                    return Err(format!("o objeto {n} é de pontos, não uma forma"));
+                };
+                let Some(mut prm) = sh.live_param() else {
+                    return Err(format!("o objeto {n} não tem medidas editáveis (só retângulos e arcos que não tiveram os pontos mudados à mão)"));
+                };
+                let max_r = prm.max_radius();
+                match &mut prm.prim {
+                    Prim::RoundRect { r: rr, .. } => {
+                        if start.is_some() || end.is_some() || kind.is_some() {
+                            return Err(format!("o objeto {n} é um retângulo: use raio_canto"));
+                        }
+                        if let Some(v) = r {
+                            *rr = v.min(max_r);
+                        }
+                        done.push(format!("{n}: raio dos cantos {:.1} mm", *rr));
+                    }
+                    Prim::Arc { start: s, end: e, kind: k, .. } => {
+                        if r.is_some() {
+                            return Err(format!("o objeto {n} é um arco: use angulo_inicial, angulo_final ou tipo_arco"));
+                        }
+                        if let Some(v) = start {
+                            *s = v;
+                        }
+                        if let Some(v) = end {
+                            *e = v;
+                        }
+                        if let Some(v) = kind {
+                            *k = v;
+                        }
+                        done.push(format!("{n}: {} de {:.0}° a {:.0}°", k.label(), *s, *e));
+                    }
+                }
+                sh.set_param(prm);
+                items[i].touch();
+            }
+            Ok(format!("Medidas mudadas — {}.", done.join("; ")))
+        })
+    }
+
+    fn t_weld(&mut self, a: &Value) -> R {
+        let idx = self.targets(a, false)?;
+        self.op(|items| {
+            let before = items.len();
+            let i = crate::ops::weld(items, &idx)?;
+            Ok(format!("Formas unidas no objeto {} (com a costura dele). Agora há {} objeto(s) ({} a menos): confira os números com listar_objetos.", i + 1, items.len(), before - items.len()))
+        })
+    }
+
+    fn t_intersect(&mut self, a: &Value) -> R {
+        let idx = self.targets(a, false)?;
+        self.op(|items| {
+            let i = crate::ops::intersect(items, &idx)?;
+            Ok(format!("Ficou só a área comum, no objeto {}. Agora há {} objeto(s): confira os números com listar_objetos.", i + 1, items.len()))
+        })
+    }
+
+    fn t_region_line(&mut self, a: &Value) -> R {
+        let idx = self.targets(a, false)?;
+        self.op(|items| match crate::ops::region_to_line(items, &idx) {
+            0 => Err("nenhum dos objetos é uma forma fechada com preenchimento".into()),
+            n => Ok(format!("{n} região(ões) viraram só o contorno costurado (ponto corrido na cor do preenchimento, se não tinham contorno).")),
+        })
+    }
+
+    fn t_offset(&mut self, a: &Value) -> R {
+        let idx = self.targets(a, false)?;
+        let d = num(a, "distancia")?.unwrap_or(2.0);
+        let count = num(a, "quantidade")?.unwrap_or(1.0);
+        if !(0.2..=100.0).contains(&d) {
+            return Err("'distancia' deve ficar entre 0,2 e 100 mm".into());
+        }
+        if !(1.0..=20.0).contains(&count) {
+            return Err("'quantidade' deve ficar entre 1 e 20".into());
+        }
+        let inside = match string(a, "lado").as_deref() {
+            None | Some("fora") => false,
+            Some("dentro") => true,
+            Some(o) => return Err(format!("'lado' deve ser \"fora\" ou \"dentro\", não \"{o}\"")),
+        };
+        self.op(|items| {
+            let v = crate::ops::offset_lines(items, &idx, if inside { -d } else { d }, count as usize)?;
+            let list: Vec<String> = v.iter().map(|i| (i + 1).to_string()).collect();
+            Ok(format!("{} linha(s) paralela(s) criada(s), costuradas logo depois da forma: objeto(s) {}. Os números dos objetos seguintes mudaram.", v.len(), list.join(", ")))
+        })
+    }
+
+    fn t_split(&mut self, a: &Value) -> R {
+        let it = self.index(num(a, "objeto")?.ok_or("informe 'objeto' (número)")? as u64)?;
+        let line = num(a, "linha")?.unwrap_or(1.0) as usize;
+        let point = num(a, "ponto")?.ok_or("informe 'ponto' (número do ponto na linha, a partir de 1)")? as usize;
+        if line == 0 || point == 0 {
+            return Err("'linha' e 'ponto' começam em 1".into());
+        }
+        self.op(|items| match crate::ops::split_at_node(items, it, line - 1, point - 1)? {
+            Some(n) => Ok(format!("Linha dividida: a segunda metade virou o objeto {} (os seguintes mudaram de número).", n + 1)),
+            None => Ok("Contorno aberto no ponto escolhido (o preenchimento virou linha).".into()),
+        })
+    }
+
+    fn t_copy(&mut self, a: &Value, kind: &str) -> R {
+        let idx = self.targets(a, false)?;
+        let b = self.bbox_of(&idx);
+        if !b.is_valid() {
+            return Err("os objetos estão vazios".into());
+        }
+        let count = |k: &str, def: f64, max: f64| -> Result<usize, String> {
+            let n = num(a, k)?.unwrap_or(def);
+            if n < 1.0 || n > max {
+                return Err(format!("'{k}' deve ficar entre 1 e {max}"));
+            }
+            Ok(n as usize)
+        };
+        let gap = num(a, "espaco")?.unwrap_or(2.0);
+        let ts = match kind {
+            "espelhado" => {
+                let side = match string(a, "lado") {
+                    None => crate::arrange::Side::Right,
+                    Some(s) => crate::arrange::Side::parse(&s).ok_or("'lado' deve ser direita, esquerda, abaixo ou acima")?,
+                };
+                vec![crate::arrange::mirror(&b, side, gap)]
+            }
+            "linha" => crate::arrange::line(&b, count("quantidade", 3.0, 100.0)? + 1, gap, num(a, "angulo")?.unwrap_or(0.0)),
+            "grade" => crate::arrange::grid(&b, count("linhas", 2.0, 50.0)?, count("colunas", 2.0, 50.0)?, gap, num(a, "espaco_vertical")?.unwrap_or(gap)),
+            _ => {
+                let r = num(a, "raio")?.unwrap_or(30.0);
+                let rx = num(a, "raio_x")?.unwrap_or(r);
+                let ry = num(a, "raio_y")?.unwrap_or(r);
+                if rx < 1.0 || ry < 1.0 {
+                    return Err("o raio deve ter pelo menos 1 mm".into());
+                }
+                let n = count("quantidade", 6.0, 100.0)?;
+                if n < 2 {
+                    return Err("'quantidade' em círculo conta o original: use 2 ou mais".into());
+                }
+                crate::arrange::around(&b, n, rx, ry, boolean(a, "girar").unwrap_or(true))
+            }
+        };
+        if ts.is_empty() {
+            return Err("nenhuma cópia com esses valores".into());
+        }
+        let fits = {
+            let mut all = b;
+            for t in &ts {
+                let mut tb = BBox::empty();
+                for q in [b.min, p(b.max.x, b.min.y), b.max, p(b.min.x, b.max.y)] {
+                    tb.add(t.apply(q));
+                }
+                all.union(&tb);
+            }
+            self.fits(&all)
+        };
+        self.op(|items| {
+            let v = crate::ops::add_copies(items, &idx, &ts);
+            let first = v.first().map_or(0, |x| x + 1);
+            let last = v.last().map_or(0, |x| x + 1);
+            let mut msg = format!("{} cópia(s) criada(s) no fim da ordem de costura: objetos {first} a {last}.", ts.len());
+            if !fits {
+                msg.push_str(" Atenção: parte das cópias ficou fora do bastidor.");
+            }
+            Ok(msg)
+        })
+    }
+
+    fn t_floral(&mut self, a: &Value) -> R {
+        let idx = self.targets(a, false)?;
+        let petals = num(a, "petalas")?.unwrap_or(6.0);
+        if !(2.0..=48.0).contains(&petals) {
+            return Err("'petalas' deve ficar entre 2 e 48".into());
+        }
+        let d = num(a, "distancia")?.unwrap_or(0.0);
+        let weld = boolean(a, "unir").unwrap_or(true);
+        self.op(|items| {
+            let v = crate::ops::floral(items, &idx, petals as usize, d, weld)?;
+            Ok(if v.len() == 1 && weld {
+                format!("Flor de {petals:.0} pétalas unida numa forma: objeto {}. Confira os números com listar_objetos.", v[0] + 1)
+            } else {
+                format!("Flor de {petals:.0} pétalas: {} cópia(s) criada(s) no fim da ordem de costura.", v.len())
+            })
+        })
+    }
+
+    fn t_knife(&mut self, a: &Value) -> R {
+        let line: Vec<P> = match a.get("linha").or_else(|| a.get("pontos")) {
+            Some(Value::Array(v)) if v.len() == 4 && v.iter().all(|x| x.is_number()) => {
+                let n: Vec<f64> = v.iter().map(|x| x.as_f64().unwrap_or(0.0)).collect();
+                vec![p(n[0], n[1]), p(n[2], n[3])]
+            }
+            Some(Value::Array(v)) => v
+                .iter()
+                .map(|q| match q.as_array().map(|c| c.iter().filter_map(|x| x.as_f64()).collect::<Vec<_>>()) {
+                    Some(c) if c.len() == 2 => Ok(p(c[0], c[1])),
+                    _ => Err("cada ponto da linha deve ser [x, y]".to_string()),
+                })
+                .collect::<Result<_, _>>()?,
+            _ => return Err("informe 'linha' como [x1, y1, x2, y2] (mm) ou uma lista de pontos [[x, y], ...]".into()),
+        };
+        if line.len() < 2 || line.len() > 200 {
+            return Err("a linha da faca precisa de 2 a 200 pontos".into());
+        }
+        let targets = match a.get("objetos") {
+            None | Some(Value::Null) => (0..self.items.len()).collect(),
+            Some(_) => self.targets(a, false)?,
+        };
+        let mut plan: Vec<(usize, Vec<Shape>)> = Vec::new();
+        for i in targets {
+            if let Body::Shape(sh) = &self.items[i].body {
+                if let Some(parts) = crate::boolean::knife(sh, &line) {
+                    plan.push((i, parts));
+                }
+            }
+        }
+        if plan.is_empty() {
+            return Err("a faca não cortou nada: a linha precisa atravessar o objeto de um lado ao outro, começando e terminando fora dele".into());
+        }
+        self.checkpoint();
+        plan.sort_by_key(|p| std::cmp::Reverse(p.0));
+        let mut report = Vec::new();
+        for (i, parts) in plan {
+            let base = self.items[i].name.clone();
+            let group = self.items[i].group;
+            let n = parts.len();
+            let new_items: Vec<Item> = parts
+                .into_iter()
+                .enumerate()
+                .map(|(k, sh)| {
+                    let mut it = Item::shape(format!("{base} {}", (b'a' + (k as u8 % 26)) as char), sh);
+                    it.group = group;
+                    it
+                })
+                .collect();
+            self.items.splice(i..i + 1, new_items);
+            report.push((i, n));
+        }
+        report.reverse();
+        // numbers after earlier cuts shift: say where each piece ended up
+        let mut shift = 0;
+        let lines: Vec<String> = report
+            .iter()
+            .map(|&(i, n)| {
+                let first = i + shift + 1;
+                shift += n - 1;
+                format!("objeto {} → pedaços {}–{}", i + 1, first, first + n - 1)
+            })
+            .collect();
+        Ok(vec![text_content(format!("Cortado: {}. Cada pedaço fica com a costura do original. Os números dos objetos seguintes mudaram; use listar_objetos.", lines.join("; ")))])
+    }
+
+    fn t_group(&mut self, a: &Value, on: bool) -> R {
+        let idx = self.targets(a, false)?;
+        self.checkpoint();
+        let g = self.next_group();
+        for &i in &idx {
+            self.items[i].group = if on { Some(g) } else { None };
+        }
+        Ok(vec![text_content(if on { format!("{} objeto(s) agrupado(s) (grupo {g}).", idx.len()) } else { format!("{} objeto(s) desagrupado(s).", idx.len()) })])
+    }
+
+    fn t_order(&mut self, a: &Value) -> R {
+        if let Some(list) = a.get("ordem").and_then(|v| v.as_array()) {
+            let mut order = Vec::new();
+            for x in list {
+                let i = self.index(x.as_u64().ok_or("'ordem' deve ter apenas números")?)?;
+                if order.contains(&i) {
+                    return Err(format!("o objeto {} aparece duas vezes em 'ordem'", i + 1));
+                }
+                order.push(i);
+            }
+            if order.len() != self.items.len() {
+                return Err(format!("'ordem' deve listar todos os {} objetos, cada um uma vez", self.items.len()));
+            }
+            self.checkpoint();
+            let mut slots: Vec<Option<Item>> = std::mem::take(&mut self.items).into_iter().map(Some).collect();
+            self.items = order.iter().map(|&i| slots[i].take().unwrap()).collect();
+            return Ok(vec![text_content("Nova ordem de costura aplicada.")]);
+        }
+        let i = self.index(num(a, "objeto")?.ok_or("informe 'objeto' e 'posicao', ou 'ordem' com todos os números")? as u64)?;
+        let n = self.items.len();
+        let to = match a.get("posicao") {
+            Some(Value::String(s)) if s == "primeiro" => 0,
+            Some(Value::String(s)) if s == "ultimo" => n - 1,
+            Some(Value::Number(k)) => (k.as_u64().unwrap_or(1).clamp(1, n as u64) - 1) as usize,
+            _ => return Err("'posicao' deve ser \"primeiro\", \"ultimo\" ou um número".into()),
+        };
+        self.checkpoint();
+        let it = self.items.remove(i);
+        self.items.insert(to, it);
+        Ok(vec![text_content(format!("O objeto agora é costurado na posição {} de {n}.", to + 1))])
+    }
+
+    fn t_optimize(&mut self) -> R {
+        self.checkpoint();
+        let mut order: Vec<u8> = Vec::new();
+        for it in &self.items {
+            for c in it.colors() {
+                if !order.contains(&c) {
+                    order.push(c);
+                }
+            }
+        }
+        let before = self.runs().len();
+        let key = |it: &Item| it.colors().first().and_then(|c| order.iter().position(|o| o == c)).unwrap_or(usize::MAX);
+        // stable: objects of one colour keep their relative order (back to front)
+        let mut idx: Vec<usize> = (0..self.items.len()).collect();
+        idx.sort_by_key(|i| key(&self.items[*i]));
+        let mut slots: Vec<Option<Item>> = std::mem::take(&mut self.items).into_iter().map(Some).collect();
+        self.items = idx.iter().map(|i| slots[*i].take().unwrap()).collect();
+        let after = self.runs().len();
+        Ok(vec![text_content(format!(
+            "Ordem agrupada por cor: {before} → {after} blocos de cor. Confira na prévia se nada que deveria ficar na frente foi para trás."
+        ))])
+    }
+
+    fn t_align(&mut self, a: &Value) -> R {
+        let idx = self.targets(a, false)?;
+        let mode = string(a, "modo").ok_or("informe 'modo': esquerda, direita, topo, base, centro_horizontal ou centro_vertical")?;
+        let all = self.bbox_of(&idx);
+        self.checkpoint();
+        for &i in &idx {
+            let b = self.items[i].bbox();
+            let (dx, dy) = match mode.as_str() {
+                "esquerda" => (all.min.x - b.min.x, 0.0),
+                "direita" => (all.max.x - b.max.x, 0.0),
+                "topo" => (0.0, all.min.y - b.min.y),
+                "base" => (0.0, all.max.y - b.max.y),
+                "centro_horizontal" => (all.center().x - b.center().x, 0.0),
+                "centro_vertical" => (0.0, all.center().y - b.center().y),
+                o => return Err(format!("modo \"{o}\" desconhecido")),
+            };
+            self.items[i].transform(&Affine::translate(dx, dy));
+        }
+        Ok(vec![text_content(format!("{} objeto(s) alinhado(s) ({mode}).", idx.len()))])
+    }
+
+    fn t_center(&mut self, a: &Value) -> R {
+        let idx = self.targets(a, true)?;
+        let b = self.bbox_of(&idx);
+        if !b.is_valid() {
+            return Err("nada para centralizar".into());
+        }
+        self.checkpoint();
+        let c = b.center();
+        self.transform(&idx, &Affine::translate(-c.x, -c.y));
+        Ok(vec![text_content(format!("{} objeto(s) centralizado(s) no bastidor.", idx.len()))])
+    }
+}
+
+// ------------------------------------------------------------ sewing
+
+/// Apply the sewing keys present in `a` to a shape. Returns notes for the agent.
+fn apply_sewing(sh: &mut Shape, a: &Value) -> Result<Vec<String>, String> {
+    let mut notes = Vec::new();
+    let closed = sh.is_closed();
+    let s = &mut sh.sew;
+    if let Some(v) = string(a, "preenchimento") {
+        s.fill = match v.as_str() {
+            "nenhum" => FillKind::None,
+            "tatami" | "preenchimento" => FillKind::Tatami,
+            "cetim" => FillKind::Satin,
+            o => return Err(format!("preenchimento \"{o}\" desconhecido: use nenhum, tatami ou cetim")),
+        };
+        if s.fill != FillKind::None && !closed {
+            notes.push("Objetos abertos (linhas) não têm preenchimento; use 'linha'.".to_string());
+        }
+    }
+    if let Some(v) = string(a, "linha") {
+        s.line = match v.as_str() {
+            "nenhuma" => LineKind::None,
+            "corrido" => LineKind::Running,
+            "triplo" => LineKind::Triple,
+            "cetim" => LineKind::Satin,
+            o => return Err(format!("linha \"{o}\" desconhecida: use nenhuma, corrido, triplo ou cetim")),
+        };
+    }
+    if let Some(c) = a.get("cor_preenchimento") {
+        s.fill_color = color(c)?;
+    }
+    if let Some(c) = a.get("cor_linha") {
+        s.line_color = color(c)?;
+    }
+    if let Some(c) = a.get("cor") {
+        let c = color(c)?;
+        if s.fill != FillKind::None && closed {
+            s.fill_color = c;
+        } else {
+            s.line_color = c;
+        }
+    }
+    let range = |key: &str, lo: f64, hi: f64| -> Result<Option<f64>, String> {
+        match num(a, key)? {
+            Some(v) if !(lo..=hi).contains(&v) => Err(format!("'{key}' deve ficar entre {lo} e {hi}")),
+            v => Ok(v),
+        }
+    };
+    if let Some(v) = range("densidade", 1.0, 10.0)? {
+        s.fill_density = v;
+    }
+    if let Some(v) = range("densidade_cetim", 1.0, 10.0)? {
+        s.satin_density = v;
+    }
+    if let Some(v) = range("largura_cetim", 0.5, 10.0)? {
+        s.satin_width = v;
+    }
+    if let Some(v) = range("comprimento_ponto", 1.0, 10.0)? {
+        s.fill_stitch_len = v;
+    }
+    if let Some(v) = range("passo_corrido", 0.5, 10.0)? {
+        s.run_pitch = v;
+    }
+    if let Some(v) = range("compensacao", 0.0, 2.0)? {
+        s.pull_comp = v;
+    }
+    if let Some(v) = boolean(a, "costura_base") {
+        s.underlay = v;
+    }
+    if let Some(v) = boolean(a, "furo") {
+        s.skip_under = v;
+    }
+    if let Some(v) = num(a, "angulo")? {
+        s.fill_angle = v.rem_euclid(180.0);
+    }
+    if let Some(v) = string(a, "direcao") {
+        s.dir_mode = match v.as_str() {
+            "travada" => DirMode::Fixed,
+            "automatica" => DirMode::Auto,
+            "manual" => DirMode::Manual,
+            o => return Err(format!("direção \"{o}\" desconhecida: use travada, automatica ou manual")),
+        };
+    } else if num(a, "angulo")?.is_some() && s.dir_mode == DirMode::Auto {
+        s.dir_mode = DirMode::Fixed;
+    }
+    if let Some(list) = a.get("linhas_orientacao") {
+        let list = list.as_array().ok_or("'linhas_orientacao' deve ser uma lista de [x1, y1, x2, y2]")?;
+        if list.len() > MAX_GUIDES {
+            return Err(format!("no máximo {MAX_GUIDES} linhas de orientação por objeto"));
+        }
+        let rings: Vec<Vec<P>> = sh.flat().into_iter().filter(|(v, c)| *c && v.len() >= 3).map(|(v, _)| v).collect();
+        let mut ok: Vec<[P; 2]> = Vec::new();
+        for (k, g) in list.iter().enumerate() {
+            let v: Vec<f64> = g.as_array().map(|g| g.iter().filter_map(|x| x.as_f64()).collect()).unwrap_or_default();
+            if v.len() != 4 {
+                return Err(format!("a linha de orientação {} deve ser [x1, y1, x2, y2]", k + 1));
+            }
+            let (a0, b0) = (p(v[0], v[1]), p(v[2], v[3]));
+            if !guided::guide_crosses(&rings, a0, b0) {
+                notes.push(format!("Linha de orientação {} recusada: precisa começar e terminar fora do objeto, atravessando-o.", k + 1));
+                continue;
+            }
+            if let Some(why) = guided::guide_conflict(&rings, &ok, a0, b0) {
+                notes.push(format!("Linha de orientação {} recusada: {why}.", k + 1));
+                continue;
+            }
+            ok.push([a0, b0]);
+        }
+        sh.guides = ok;
+        if sh.guides.is_empty() {
+            if sh.sew.dir_mode == DirMode::Manual {
+                sh.sew.dir_mode = DirMode::Auto;
+                notes.push("Sem linhas válidas: a direção ficou automática.".into());
+            }
+        } else {
+            sh.sew.dir_mode = DirMode::Manual;
+            sh.sew.fill_angle = guided::guide_angle(&sh.guides[0]);
+            if sh.sew.fill == FillKind::None && closed {
+                sh.sew.fill = FillKind::Tatami;
+            }
+        }
+    } else if sh.sew.dir_mode == DirMode::Manual && sh.guides.is_empty() {
+        notes.push("Direção manual sem linhas de orientação: informe 'linhas_orientacao'; até lá vale o ângulo travado.".into());
+    }
+    if sh.sew.fill == FillKind::None && sh.sew.line == LineKind::None {
+        notes.push("Atenção: o objeto ficou sem preenchimento e sem linha, então não gera pontos.".into());
+    }
+    Ok(notes)
+}
+
+fn sew_json(s: &Sewing, closed: bool) -> Value {
+    let mut o = Map::new();
+    o.insert(
+        "linha".into(),
+        json!(match s.line {
+            LineKind::None => "nenhuma",
+            LineKind::Running => "corrido",
+            LineKind::Triple => "triplo",
+            LineKind::Satin => "cetim",
+        }),
+    );
+    if s.line != LineKind::None {
+        o.insert("cor_linha".into(), json!(s.line_color));
+        if s.line == LineKind::Satin {
+            o.insert("largura_cetim".into(), json!(s.satin_width));
+        }
+    }
+    if closed {
+        o.insert(
+            "preenchimento".into(),
+            json!(match s.fill {
+                FillKind::None => "nenhum",
+                FillKind::Tatami => "tatami",
+                FillKind::Satin => "cetim",
+            }),
+        );
+        if s.fill != FillKind::None {
+            o.insert("cor_preenchimento".into(), json!(s.fill_color));
+            o.insert("densidade".into(), json!(if s.fill == FillKind::Satin { s.satin_density } else { s.fill_density }));
+            o.insert(
+                "direcao".into(),
+                json!(match s.dir_mode {
+                    DirMode::Fixed => "travada",
+                    DirMode::Auto => "automatica",
+                    DirMode::Manual => "manual",
+                }),
+            );
+            if s.dir_mode != DirMode::Auto {
+                o.insert("angulo".into(), json!(round1(s.fill_angle)));
+            }
+        }
+    }
+    o.insert("costura_base".into(), json!(s.underlay));
+    if s.skip_under {
+        o.insert("furo".into(), json!(true));
+    }
+    Value::Object(o)
+}
+
+// ------------------------------------------------------------ small helpers
+
+fn num(a: &Value, key: &str) -> Result<Option<f64>, String> {
+    match a.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v.as_f64().filter(|x| x.is_finite()).map(Some).ok_or(format!("'{key}' deve ser um número")),
+    }
+}
+
+fn string(a: &Value, key: &str) -> Option<String> {
+    a.get(key).and_then(|v| v.as_str()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+fn boolean(a: &Value, key: &str) -> Option<bool> {
+    a.get(key).and_then(|v| v.as_bool())
+}
+
+fn round1(v: f64) -> f64 {
+    (v * 10.0).round() / 10.0
+}
+
+fn dedup(v: Vec<String>) -> Vec<String> {
+    let mut o: Vec<String> = Vec::new();
+    for s in v {
+        if !o.contains(&s) {
+            o.push(s);
+        }
+    }
+    o
+}
+
+/// A thread colour from a chart code (1-64), "#rrggbb" or a thread name.
+fn color(v: &Value) -> Result<u8, String> {
+    if let Some(n) = v.as_u64() {
+        if (1..=64).contains(&n) {
+            return Ok(n as u8);
+        }
+        return Err(format!("cor {n} fora da cartela (1 a 64; veja listar_linhas)"));
+    }
+    let s = v.as_str().ok_or("a cor deve ser um número (1-64), \"#rrggbb\" ou o nome de uma linha")?.trim();
+    if let Ok(n) = s.parse::<u64>() {
+        return color(&json!(n));
+    }
+    if let Some(hex) = s.strip_prefix('#') {
+        let hex = if hex.len() == 3 { hex.chars().flat_map(|c| [c, c]).collect::<String>() } else { hex.to_string() };
+        if hex.len() == 6 {
+            if let Ok(v) = u32::from_str_radix(&hex, 16) {
+                return Ok(threads::nearest([(v >> 16) as u8, (v >> 8) as u8, v as u8]));
+            }
+        }
+        return Err(format!("cor \"{s}\" inválida: use #rrggbb"));
+    }
+    let low = s.to_lowercase();
+    (1..=64u8).find(|&i| threads::name(i).to_lowercase() == low).or_else(|| (1..=64u8).find(|&i| threads::name(i).to_lowercase().contains(&low))).ok_or(format!("linha \"{s}\" não encontrada; veja listar_linhas"))
+}
+
+fn thread_table() -> String {
+    let mut s = String::from("Cartela de linhas (código, nome, cor):\n");
+    for i in 1..=64u8 {
+        let c = threads::rgb(i);
+        s.push_str(&format!("{i:>2}  {}  #{:02x}{:02x}{:02x}\n", threads::name(i), c[0], c[1], c[2]));
+    }
+    s.push_str("Use o código em 'cor', 'cor_preenchimento' ou 'cor_linha'. Um \"#rrggbb\" também serve: vira a linha mais próxima da cartela.");
+    s
+}
+
+/// A path through points: straight segments, or a smooth curve (Catmull-Rom).
+fn through(v: &[P], closed: bool, smooth: bool) -> SubPath {
+    let n = v.len();
+    let nodes = (0..n)
+        .map(|i| {
+            if !smooth {
+                return Node::corner(v[i]);
+            }
+            let prev = if i > 0 { v[i - 1] } else if closed { v[n - 1] } else { v[i] };
+            let next = if i + 1 < n { v[i + 1] } else if closed { v[0] } else { v[i] };
+            let t = (next - prev) * (1.0 / 6.0);
+            Node { p: v[i], cin: v[i] - t, cout: v[i] + t }
+        })
+        .collect();
+    SubPath { nodes, closed }
+}
+
+fn centroid(sp: &SubPath) -> P {
+    let mut b = BBox::empty();
+    for q in sp.flatten() {
+        b.add(q);
+    }
+    b.center()
+}
+
+/// Shrink and centre imported items so they fit in the hoop (like the app's import).
+fn fit_into(items: &mut [Item], hoop: Hoop) {
+    let mut b = BBox::empty();
+    for it in items.iter() {
+        b.union(&it.bbox());
+    }
+    if !b.is_valid() {
+        return;
+    }
+    let c = b.center();
+    let s = ((hoop.w * 0.9) / b.w().max(0.1)).min((hoop.h * 0.9) / b.h().max(0.1)).min(1.0);
+    let t = Affine { a: s, b: 0.0, c: 0.0, d: s, e: -c.x * s, f: -c.y * s };
+    for it in items {
+        it.transform(&t);
+    }
+}
+
+fn resolve(path: &str) -> PathBuf {
+    let path = path.trim();
+    if let Some(rest) = path.strip_prefix("~/") {
+        if let Some(h) = std::env::var_os("HOME") {
+            return PathBuf::from(h).join(rest);
+        }
+    }
+    let p = PathBuf::from(path);
+    if p.is_absolute() {
+        p
+    } else {
+        std::env::current_dir().map(|d| d.join(&p)).unwrap_or(p)
+    }
+}
+
+fn out_path(a: &Value, ext: &str) -> Result<PathBuf, String> {
+    out_path_key(a, "caminho", ext)
+}
+
+/// Where to write: adds the extension if missing; never overwrites unless
+/// `sobrescrever` is true; the folder must exist.
+fn out_path_key(a: &Value, key: &str, ext: &str) -> Result<PathBuf, String> {
+    let raw = string(a, key).ok_or(format!("informe '{key}' (onde gravar o arquivo .{ext})"))?;
+    let mut path = resolve(&raw);
+    if path.extension().map_or(true, |e| e.to_string_lossy().to_lowercase() != ext) {
+        path.set_extension(ext);
+    }
+    if path.exists() && !boolean(a, "sobrescrever").unwrap_or(false) {
+        return Err(format!("{} já existe; para substituir, chame de novo com \"sobrescrever\": true", path.display()));
+    }
+    match path.parent() {
+        Some(d) if !d.as_os_str().is_empty() && !d.is_dir() => Err(format!("a pasta {} não existe", d.display())),
+        _ => Ok(path),
+    }
+}
+
+fn base64(data: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut s = String::with_capacity(data.len().div_ceil(3) * 4);
+    for c in data.chunks(3) {
+        let b = [c[0], *c.get(1).unwrap_or(&0), *c.get(2).unwrap_or(&0)];
+        let n = (b[0] as u32) << 16 | (b[1] as u32) << 8 | b[2] as u32;
+        s.push(T[(n >> 18) as usize & 63] as char);
+        s.push(T[(n >> 12) as usize & 63] as char);
+        s.push(if c.len() > 1 { T[(n >> 6) as usize & 63] as char } else { '=' });
+        s.push(if c.len() > 2 { T[n as usize & 63] as char } else { '=' });
+    }
+    s
+}
+
+// ------------------------------------------------------------ tool catalogue
+
+fn schema(props: Value, required: &[&str]) -> Value {
+    json!({"type": "object", "properties": props, "required": required})
+}
+
+fn objetos() -> Value {
+    json!({"description": "Números dos objetos (de listar_objetos, começando em 1), ou \"todos\".", "anyOf": [{"type": "array", "items": {"type": "integer", "minimum": 1}}, {"type": "string", "enum": ["todos"]}]})
+}
+
+fn sewing_props() -> Map<String, Value> {
+    let v = json!({
+        "preenchimento": {"type": "string", "enum": ["nenhum", "tatami", "cetim"], "description": "Preenchimento de formas fechadas. tatami: áreas grandes; cetim: faixas estreitas (até ~7 mm)."},
+        "linha": {"type": "string", "enum": ["nenhuma", "corrido", "triplo", "cetim"], "description": "Costura do contorno ou da linha."},
+        "cor": {"description": "Cor principal (preenchimento, ou a linha se não houver preenchimento): código 1-64, \"#rrggbb\" ou nome."},
+        "cor_preenchimento": {"description": "Código 1-64, \"#rrggbb\" ou nome da linha."},
+        "cor_linha": {"description": "Código 1-64, \"#rrggbb\" ou nome da linha."},
+        "densidade": {"type": "number", "description": "Linhas por mm do preenchimento tatami (padrão 4,5; 3-6 é o usual)."},
+        "densidade_cetim": {"type": "number", "description": "Linhas por mm do cetim (padrão 4,5)."},
+        "largura_cetim": {"type": "number", "description": "Largura da linha em cetim, mm (padrão 2; 0,5-10)."},
+        "comprimento_ponto": {"type": "number", "description": "Comprimento do ponto do tatami, mm (padrão 4)."},
+        "passo_corrido": {"type": "number", "description": "Comprimento do ponto corrido, mm (padrão 2)."},
+        "direcao": {"type": "string", "enum": ["travada", "automatica", "manual"], "description": "travada: todos os pontos no 'angulo'; automatica: segue a forma (bom para faixas, letras, pétalas); manual: segue 'linhas_orientacao'."},
+        "angulo": {"type": "number", "description": "Ângulo dos pontos em graus (0 = horizontal, 90 = vertical). Com direção travada."},
+        "linhas_orientacao": {"type": "array", "items": {"type": "array", "items": {"type": "number"}, "minItems": 4, "maxItems": 4}, "description": "Direção manual: linhas [x1, y1, x2, y2] em mm que atravessam o objeto de uma borda à outra (as duas pontas fora dele). Os pontos seguem cada linha e mudam suavemente entre elas. Não podem se cruzar dentro do objeto nem ficar quase em cima uma da outra."},
+        "costura_base": {"type": "boolean", "description": "Costura de base por baixo (padrão true; deixa o bordado firme)."},
+        "compensacao": {"type": "number", "description": "Compensação de puxada, mm (0-2)."},
+        "furo": {"type": "boolean", "description": "Furo: na hora de costurar, o preenchimento deixa de fora a área coberta pelas peças costuradas depois (fica 1 mm por baixo delas). O contorno do objeto não muda; desligue para voltar ao normal."}
+    });
+    v.as_object().cloned().unwrap_or_default()
+}
+
+fn with_sewing(mut props: Map<String, Value>) -> Value {
+    props.extend(sewing_props());
+    Value::Object(props)
+}
+
+fn tool(name: &str, desc: &str, input: Value) -> Value {
+    json!({"name": name, "description": desc, "inputSchema": input})
+}
+
+pub fn tools() -> Vec<Value> {
+    let save = |what: &str| schema(json!({"caminho": {"type": "string", "description": format!("Arquivo {what} a gravar (caminho absoluto, ~/... ou relativo à pasta atual).")}, "sobrescrever": {"type": "boolean", "description": "Substituir se já existir (padrão false)."}}), &["caminho"]);
+    let mut sh_props = Map::new();
+    for (k, v) in [
+        ("tipo", json!({"type": "string", "description": "retangulo, elipse, circulo, arco, leque, corda, poligono, estrela, linha, curva, ou o nome de uma forma da biblioteca (listar_formas), como coracao, flor-5, borboleta ou flores/tulipa. Formas da biblioteca: lado maior 40 mm se não der largura/altura; só uma das duas mantém a proporção; com várias peças, elas vêm agrupadas."})),
+        ("raio_canto", json!({"type": "number", "description": "retangulo: raio dos cantos arredondados em mm (padrão 0)."})),
+        ("angulo_inicial", json!({"type": "number", "description": "arco/leque/corda: ângulo onde começa, em graus (0 = direita, 90 = baixo; padrão 180)."})),
+        ("angulo_final", json!({"type": "number", "description": "arco/leque/corda: ângulo onde termina (padrão 0). De 180 a 0 dá a metade de cima."})),
+        ("x", json!({"type": "number", "description": "Centro x em mm (retangulo, elipse, estrela)."})),
+        ("y", json!({"type": "number", "description": "Centro y em mm."})),
+        ("largura", json!({"type": "number", "description": "Largura em mm."})),
+        ("altura", json!({"type": "number", "description": "Altura em mm (padrão = largura)."})),
+        ("rotacao", json!({"type": "number", "description": "Gira a forma, em graus (sentido horário na tela). Diferente de 'angulo', que é a direção dos pontos."})),
+        ("pontos", json!({"type": "array", "items": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2}, "description": "poligono, linha, curva: [[x, y], ...] em mm."})),
+        ("suave", json!({"type": "boolean", "description": "Passa uma curva suave pelos pontos (padrão: true para curva)."})),
+        ("fechado", json!({"type": "boolean", "description": "linha/curva: fecha o contorno (vira forma com preenchimento)."})),
+        ("pontas", json!({"type": "integer", "description": "estrela: número de pontas (padrão 5)."})),
+        ("raio_interno", json!({"type": "number", "description": "estrela: raio interno como fração do externo (padrão 0,45)."})),
+        ("nome", json!({"type": "string"})),
+    ] {
+        sh_props.insert(k.into(), v);
+    }
+    let mut tx_props = Map::new();
+    for (k, v) in [
+        ("texto", json!({"type": "string", "description": "Texto (pode ter várias linhas)."})),
+        ("tamanho_mm", json!({"type": "number", "description": "Altura das maiúsculas em mm (padrão 10; abaixo de 5 mm fica difícil de ler)."})),
+        ("x", json!({"type": "number", "description": "Centro do texto, mm."})),
+        ("y", json!({"type": "number"})),
+        ("fonte", json!({"type": "string", "description": "Parte do nome do arquivo da fonte instalada (ex.: \"DejaVuSans-Bold\"). Padrão: uma fonte sem serifa em negrito."})),
+        ("espacamento", json!({"type": "number", "description": "Espaço extra entre letras, mm."})),
+    ] {
+        tx_props.insert(k.into(), v);
+    }
+    let mut def_props = Map::new();
+    def_props.insert("objetos".into(), objetos());
+    vec![
+        tool("ajuda", "Guia de uso e boas práticas de bordado para criar matrizes que bordam bem. Leia antes de começar um desenho.", schema(json!({}), &[])),
+        tool(
+            "novo_desenho",
+            "Começa um desenho vazio. Coordenadas em mm com (0,0) no centro do bastidor; y cresce para baixo.",
+            schema(json!({"largura_bastidor": {"type": "number", "description": "mm (padrão 130)"}, "altura_bastidor": {"type": "number", "description": "mm (padrão 180)"}, "nome": {"type": "string"}}), &[]),
+        ),
+        tool(
+            "abrir",
+            "Abre um arquivo: .pes (bordado pronto), .svg (vetores viram objetos), .png/.jpg (a imagem é convertida em regiões de cor) ou .bordado (projeto).",
+            schema(json!({"caminho": {"type": "string"}, "adicionar": {"type": "boolean", "description": "Acrescenta ao desenho atual em vez de substituir."}, "largura_mm": {"type": "number", "description": "Imagens: largura do resultado."}, "cores": {"type": "integer", "description": "Imagens: número de cores (1-12, padrão 6)."}}), &["caminho"]),
+        ),
+        tool(
+            "listar_formas",
+            "Lista a biblioteca de formas prontas (desenhadas para o projeto) por categoria: básicas, estrelas, corações, setas, molduras, flores, folhas, animais, enfeites e as formas do usuário (SVGs na pasta indicada). Cada uma tem 'nome' para usar em adicionar_forma (tipo) e quantas peças tem.",
+            schema(json!({"categoria": {"type": "string", "description": "Só esta categoria (ex.: flores)."}, "busca": {"type": "string", "description": "Parte do nome (sem precisar de acentos)."}}), &[]),
+        ),
+        tool("listar_objetos", "Lista os objetos na ordem de costura: número, nome, tipo, cores, centro, tamanho, costura e linhas de orientação.", schema(json!({}), &[])),
+        tool(
+            "adicionar_svg",
+            "Desenha com SVG: cada caminho (path, circle, ellipse, rect, polygon...) vira um objeto. fill vira preenchimento tatami com direção automática, stroke vira linha (corrido abaixo de 1,5 mm de largura, cetim acima). Use width=\"80mm\" height=\"80mm\" viewBox=\"0 0 80 80\" para que 1 unidade = 1 mm; depois posicione com centro_x/centro_y. Cores viram as linhas mais próximas da cartela. Ordem dos elementos = ordem de costura (fundo primeiro).",
+            schema(
+                json!({"svg": {"type": "string", "description": "Documento SVG completo."}, "largura_mm": {"type": "number", "description": "Redimensiona o conjunto para esta largura."}, "centro_x": {"type": "number"}, "centro_y": {"type": "number"}, "nome": {"type": "string", "description": "Prefixo dos nomes."}, "agrupar": {"type": "boolean"}, "costura": {"type": "object", "description": "Costura aplicada a todos os objetos criados (mesmas chaves de definir_costura)."}}),
+                &["svg"],
+            ),
+        ),
+        tool("adicionar_forma", "Cria uma forma: retangulo (cantos arredondados com 'raio_canto'), elipse/circulo, arco (linha aberta), leque (fatia com o centro) ou corda (fechado em linha reta), estrela, poligono (pontos), linha ou curva (pontos). Formas fechadas: preenchimento tatami com direção automática e sem contorno; linhas: ponto corrido. 'rotacao' gira a forma. Aceita também as chaves de costura de definir_costura.", schema(with_sewing(sh_props), &["tipo"])),
+        tool("adicionar_texto", "Escreve um texto com as fontes do computador; cada letra vira um objeto (agrupados), com cetim automático. Aceita as chaves de costura.", schema(with_sewing(tx_props), &["texto"])),
+        tool("definir_costura", "Muda a costura de objetos: tipo de preenchimento e de linha, cores, densidade, direção (travada, automática ou manual com linhas de orientação), costura de base.", schema(with_sewing(def_props), &["objetos"])),
+        tool(
+            "definir_cor",
+            "Troca a cor de objetos (também de bordados prontos).",
+            schema(json!({"objetos": objetos(), "cor": {"description": "Código 1-64, \"#rrggbb\" ou nome da linha."}, "alvo": {"type": "string", "enum": ["auto", "preenchimento", "linha", "ambos"]}}), &["objetos", "cor"]),
+        ),
+        tool("listar_linhas", "A cartela de 64 linhas: código, nome e cor de cada uma.", schema(json!({}), &[])),
+        tool("mover_objetos", "Move objetos: por dx/dy, ou levando o centro do conjunto para centro_x/centro_y.", schema(json!({"objetos": objetos(), "dx": {"type": "number"}, "dy": {"type": "number"}, "centro_x": {"type": "number"}, "centro_y": {"type": "number"}}), &["objetos"])),
+        tool("girar_objetos", "Gira objetos (graus, sentido horário na tela) em torno do centro do conjunto ou de centro_x/centro_y.", schema(json!({"objetos": objetos(), "graus": {"type": "number"}, "centro_x": {"type": "number"}, "centro_y": {"type": "number"}}), &["objetos", "graus"])),
+        tool("redimensionar_objetos", "Redimensiona objetos por 'escala' ou para 'largura'/'altura' em mm.", schema(json!({"objetos": objetos(), "escala": {"type": "number"}, "largura": {"type": "number"}, "altura": {"type": "number"}, "manter_proporcao": {"type": "boolean", "description": "padrão true"}}), &["objetos"])),
+        tool("espelhar_objetos", "Espelha objetos: horizontal troca esquerda e direita; vertical troca cima e baixo.", schema(json!({"objetos": objetos(), "eixo": {"type": "string", "enum": ["horizontal", "vertical"]}}), &["objetos"])),
+        tool("excluir_objetos", "Exclui objetos (os números dos seguintes mudam).", schema(json!({"objetos": objetos()}), &["objetos"])),
+        tool("agrupar", "Agrupa objetos (movem juntos no editor).", schema(json!({"objetos": objetos()}), &["objetos"])),
+        tool("desagrupar", "Desfaz o grupo dos objetos.", schema(json!({"objetos": objetos()}), &["objetos"])),
+        tool(
+            "ordem_de_costura",
+            "Muda a ordem de costura: leva 'objeto' para 'posicao' (\"primeiro\", \"ultimo\" ou número), ou aplica 'ordem' com todos os números na nova ordem. Quem é costurado depois fica por cima.",
+            schema(json!({"objeto": {"type": "integer"}, "posicao": {"description": "\"primeiro\", \"ultimo\" ou número"}, "ordem": {"type": "array", "items": {"type": "integer"}}}), &[]),
+        ),
+        tool("otimizar_ordem", "Junta objetos da mesma cor para ter menos trocas de linha (pode mudar o que fica por cima; confira na prévia).", schema(json!({}), &[])),
+        tool("alinhar", "Alinha objetos entre si.", schema(json!({"objetos": objetos(), "modo": {"type": "string", "enum": ["esquerda", "direita", "topo", "base", "centro_horizontal", "centro_vertical"]}}), &["objetos", "modo"])),
+        tool("centralizar", "Leva objetos (padrão: todos) para o centro do bastidor.", schema(json!({"objetos": objetos()}), &[])),
+        tool(
+            "cortar_com_faca",
+            "Faca: corta objetos em pedaços ao longo de uma linha que os atravessa de um lado ao outro (comece e termine fora do objeto). Cada pedaço vira um objeto com a mesma costura, no lugar do original na ordem de costura. Linhas abertas também são cortadas onde a faca passa. Sem 'objetos', corta tudo o que a linha atravessar.",
+            schema(json!({"linha": {"type": "array", "description": "[x1, y1, x2, y2] em mm, ou uma lista de pontos [[x, y], ...] para um corte em zigue-zague."}, "objetos": objetos()}), &["linha"]),
+        ),
+        tool(
+            "recortar_sobreposicao",
+            "Recorta de cada objeto em 'objetos' a área coberta pelas peças costuradas DEPOIS dele (as que ficam por cima), deixando 'sobreposicao' mm por baixo delas para não aparecer o tecido. Assim a peça de baixo não é bordada embaixo da de cima (menos pontos, bordado mais macio). 'por' limita quais peças recortam (padrão: todas as costuradas depois). Os números dos objetos não mudam; furos e pedaços separados ficam no mesmo objeto.",
+            schema(json!({"objetos": objetos(), "por": objetos(), "sobreposicao": {"type": "number", "description": "mm deixados por baixo das peças de cima (0 a 5; padrão 1)."}}), &["objetos"]),
+        ),
+        tool(
+            "travar_objetos",
+            "Trava objetos (travar=true, padrão) ou destrava (travar=false). Travados não podem ser escolhidos nem movidos na janela, e \"todos\" nas outras ferramentas os deixa de fora. Com travar=false, \"todos\" destrava todos.",
+            schema(json!({"objetos": objetos(), "travar": {"type": "boolean"}}), &["objetos"]),
+        ),
+        tool(
+            "editar_forma",
+            "Muda as medidas de retângulos e arcos depois de criados: 'raio_canto' (retângulo; 0 = cantos retos, limitado à metade do lado menor), 'angulo_inicial'/'angulo_final' em graus (0 = direita, 90 = baixo) e 'tipo_arco' (arco aberto, leque com o centro ou corda fechada). A posição, o tamanho e a rotação ficam; a costura também. Só vale para formas cujos pontos não foram mudados à mão (listar_objetos mostra 'medidas' quando é possível).",
+            schema(
+                json!({"objetos": objetos(), "raio_canto": {"type": "number", "description": "mm"}, "angulo_inicial": {"type": "number"}, "angulo_final": {"type": "number"}, "tipo_arco": {"type": "string", "enum": ["arco", "leque", "corda"]}}),
+                &["objetos"],
+            ),
+        ),
+        tool(
+            "unir",
+            "Une formas fechadas numa só, com o contorno de fora (onde se sobrepõem vira uma área só, sem costura dobrada). O resultado fica no lugar e com a costura do primeiro na ordem; os outros somem (os números mudam).",
+            schema(json!({"objetos": objetos()}), &["objetos"]),
+        ),
+        tool("intersecao", "Deixa só a área que todas as formas fechadas informadas cobrem, no lugar do primeiro na ordem; os outros somem.", schema(json!({"objetos": objetos()}), &["objetos"])),
+        tool("regiao_para_linha", "A área preenchida vira só o contorno costurado (ponto corrido na cor do preenchimento, se não havia contorno).", schema(json!({"objetos": objetos()}), &["objetos"])),
+        tool(
+            "linhas_paralelas",
+            "Cria contornos paralelos a uma forma fechada, por fora ou por dentro, cada um como linha de ponto corrido costurada logo depois da forma (bom para molduras e ecos).",
+            schema(json!({"objetos": objetos(), "distancia": {"type": "number", "description": "mm entre o contorno e a 1ª linha e entre as linhas (0,2-100; padrão 2)"}, "quantidade": {"type": "integer", "description": "1-20 (padrão 1)"}, "lado": {"type": "string", "enum": ["fora", "dentro"]}}), &["objetos"]),
+        ),
+        tool(
+            "dividir_no_ponto",
+            "Divide o contorno de um objeto num dos seus pontos: um contorno fechado se abre ali (vira linha); uma linha aberta vira duas.",
+            schema(json!({"objeto": {"type": "integer"}, "linha": {"type": "integer", "description": "Qual linha do objeto (1 = primeira, padrão)."}, "ponto": {"type": "integer", "description": "Número do ponto nessa linha, a partir de 1."}}), &["objeto", "ponto"]),
+        ),
+        tool(
+            "copiar_espelhado",
+            "Faz uma cópia espelhada dos objetos, encostada ao lado escolhido com 'espaco' mm entre eles (bom para desenhos simétricos).",
+            schema(json!({"objetos": objetos(), "lado": {"type": "string", "enum": ["direita", "esquerda", "abaixo", "acima"]}, "espaco": {"type": "number", "description": "mm (padrão 2; negativo sobrepõe)"}}), &["objetos"]),
+        ),
+        tool(
+            "copiar_em_linha",
+            "Faz cópias em fila: 'quantidade' cópias, 'espaco' mm entre elas, na direção 'angulo' (0 = direita, 90 = para baixo).",
+            schema(json!({"objetos": objetos(), "quantidade": {"type": "integer", "description": "1-100 (padrão 3)"}, "espaco": {"type": "number", "description": "mm (padrão 2)"}, "angulo": {"type": "number", "description": "graus (padrão 0)"}}), &["objetos"]),
+        ),
+        tool(
+            "copiar_em_grade",
+            "Faz cópias em linhas e colunas (o original é a primeira casa da grade).",
+            schema(json!({"objetos": objetos(), "linhas": {"type": "integer", "description": "1-50 (padrão 2)"}, "colunas": {"type": "integer", "description": "1-50 (padrão 2)"}, "espaco": {"type": "number", "description": "mm entre colunas (padrão 2)"}, "espaco_vertical": {"type": "number", "description": "mm entre linhas (padrão = espaco)"}}), &["objetos"]),
+        ),
+        tool(
+            "copiar_em_circulo",
+            "Distribui cópias em volta de um círculo (ou elipse com raio_x ≠ raio_y). O original fica no alto e o centro fica 'raio' mm abaixo dele. 'quantidade' conta o original.",
+            schema(json!({"objetos": objetos(), "quantidade": {"type": "integer", "description": "2-100 (padrão 6)"}, "raio": {"type": "number", "description": "mm (padrão 30)"}, "raio_x": {"type": "number"}, "raio_y": {"type": "number"}, "girar": {"type": "boolean", "description": "Cada cópia acompanha a curva (padrão true)."}}), &["objetos"]),
+        ),
+        tool(
+            "padrao_floral",
+            "Transforma uma pétala numa flor: cópias giradas em volta de um centro logo abaixo da pétala ('distancia' mm abaixo da ponta de baixo) e, com unir=true (padrão), tudo vira uma forma só.",
+            schema(json!({"objetos": objetos(), "petalas": {"type": "integer", "description": "2-48 (padrão 6)"}, "distancia": {"type": "number", "description": "mm (padrão 0)"}, "unir": {"type": "boolean"}}), &["objetos"]),
+        ),
+        tool("desfazer", "Desfaz a última alteração.", schema(json!({}), &[])),
+        tool(
+            "conexao",
+            "Diz se o agente está ligado à janela aberta do OpenStitch (as mudanças aparecem ao vivo na tela da pessoa) ou trabalhando num desenho separado, sem janela.",
+            schema(json!({}), &[]),
+        ),
+        tool("estatisticas", "Pontos, cores na ordem, trocas de linha, cortes, tamanho, se cabe no bastidor e tempo estimado.", schema(json!({}), &[])),
+        tool(
+            "previa",
+            "Imagem PNG do bordado com o visual de linha real (ou linhas finas). Use para conferir o resultado e corrigir.",
+            schema(json!({"largura_px": {"type": "integer", "description": "200-2000 (padrão 800)"}, "realista": {"type": "boolean", "description": "padrão true"}, "area": {"type": "string", "enum": ["desenho", "bastidor"]}, "salvar_em": {"type": "string", "description": "Também grava o PNG neste arquivo."}, "sobrescrever": {"type": "boolean"}}), &[]),
+        ),
+        tool("salvar_projeto", "Grava o projeto (.bordado) para continuar editando no OpenStitch.", save(".bordado")),
+        tool("exportar_pes", "Grava o bordado em PES para a máquina de bordar. Nunca substitui um arquivo existente sem sobrescrever=true.", save(".pes")),
+    ]
+}
+
+const LIVE_ON: &str = "Conectado à janela aberta do OpenStitch: cada mudança aparece na tela da pessoa e pode ser desfeita com Ctrl+Z.";
+const LIVE_OFF: &str = "A janela do OpenStitch não está aberta, ou não permite o agente (Arquivo → Permitir agente de IA): trabalhando num desenho separado, sem janela. Grave com exportar_pes ou salvar_projeto.";
+
+const INSTRUCTIONS: &str = "OpenStitch cria matrizes de bordado. Comece com 'ajuda' (boas práticas) e 'conexao' (se a janela do app está aberta, o trabalho aparece ao vivo nela e o desenho dela é o que você edita; então não chame novo_desenho sem a pessoa pedir, para não apagar o que ela fez). Sem janela, comece com 'novo_desenho'. Desenhe com adicionar_svg (o mais expressivo), adicionar_forma e adicionar_texto; ajuste com definir_costura e definir_cor; confira com previa e estatisticas; grave com exportar_pes. Medidas em mm, (0,0) no centro do bastidor, y para baixo.";
+
+const GUIDE: &str = "\
+GUIA DO OPENSTITCH PARA AGENTES
+
+Coordenadas
+- Tudo em milímetros. (0, 0) é o centro do bastidor; x cresce para a direita e y para BAIXO.
+- Bastidor padrão: 130 × 180 mm (x de -65 a 65, y de -90 a 90). Deixe ~5 mm de folga das bordas.
+
+Como montar um desenho
+1. novo_desenho (escolha o bastidor).
+2. Desenhe do fundo para a frente: o que é costurado depois fica por cima. Ex.: folhas e caule, depois pétalas de trás, pétalas da frente, miolo, detalhes.
+3. adicionar_svg é a forma mais rica: escreva um SVG com width=\"Wmm\" height=\"Hmm\" viewBox=\"0 0 W H\" (1 unidade = 1 mm) e posicione com centro_x/centro_y. Cada <path>/<ellipse>/<circle> com fill vira um objeto preenchido; stroke vira linha.
+4. Ajuste costura e cores com definir_costura / definir_cor; veja o resultado com previa; corrija; exporte com exportar_pes.
+
+Boas práticas de bordado
+- Tamanho mínimo: detalhes preenchidos com menos de ~2 mm de largura não bordam bem; use linha em cetim (1-4 mm) ou ponto corrido para traços finos.
+- Cetim (preenchimento \"cetim\" ou linha \"cetim\") é para faixas de até ~7 mm de largura: bordas, caules, letras, pétalas estreitas. Acima disso use tatami.
+- Tatami: densidade 4-5 linhas/mm; comprimento do ponto 3-4 mm. Para áreas muito grandes, 3,5-4 deixa o bordado mais macio.
+- Direção: \"automatica\" faz os pontos seguirem a forma (ótimo para pétalas, folhas, faixas curvas, letras). \"manual\" com linhas_orientacao dá controle total (ex.: nervuras de folha: linhas atravessando a folha de borda a borda, inclinadas como as nervuras). Formas vizinhas com direções diferentes ficam mais bonitas e realçam o relevo.
+- Sobreposição: deixe peças vizinhas se sobreporem ~1 mm (a de cima cobre a de baixo) para não aparecer o tecido entre elas.
+- Cores: cada troca de cor custa tempo. Use poucas cores (até ~8-10), e agrupe quando não mudar o que fica por cima (otimizar_ordem). Degradês: use 2-4 tons da cartela em peças sobrepostas (listar_linhas mostra os tons).
+- Contorno: um contorno em ponto corrido ou cetim estreito (1-1,5 mm) numa cor escura define bem as formas.
+- Costura de base: deixe ligada em preenchimentos (estabiliza o tecido).
+- Texto: maiúsculas com pelo menos 5-6 mm de altura.
+- Confira sempre com previa (veja se há buracos, peças fora do lugar, cores erradas) e com estatisticas (cabe no bastidor? quantos pontos? Até ~30-40 mil pontos é um bordado médio).
+
+Arquivos
+- exportar_pes grava para a máquina; salvar_projeto grava o projeto editável (.bordado) que abre no OpenStitch.
+- Nenhum arquivo existente é substituído sem \"sobrescrever\": true.";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn call(srv: &mut Server, id: u64, name: &str, args: Value) -> Value {
+        let r = srv.handle(&json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": name, "arguments": args}})).expect("answer");
+        assert!(r.get("error").is_none(), "{name}: {r}");
+        r["result"].clone()
+    }
+
+    fn ok(srv: &mut Server, id: u64, name: &str, args: Value) -> String {
+        let r = call(srv, id, name, args);
+        assert_eq!(r["isError"], false, "{name}: {r}");
+        r["content"].as_array().unwrap().iter().filter_map(|c| c["text"].as_str()).collect::<Vec<_>>().join("\n")
+    }
+
+    fn tmp(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("openstitch-mcp-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        d.join(name)
+    }
+
+    /// A whole MCP conversation: handshake, tool list, drawing, export, read back.
+    #[test]
+    fn mcp_conversation_creates_and_exports() {
+        let mut srv = Server::default();
+        let init = srv.handle(&json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "teste", "version": "1"}}})).unwrap();
+        assert_eq!(init["result"]["serverInfo"]["name"], "openstitch");
+        assert!(init["result"]["capabilities"]["tools"].is_object());
+        assert!(srv.handle(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"})).is_none());
+        let list = srv.handle(&json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})).unwrap();
+        let names: Vec<&str> = list["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
+        for n in ["novo_desenho", "adicionar_svg", "adicionar_forma", "definir_costura", "previa", "exportar_pes"] {
+            assert!(names.contains(&n), "missing {n}");
+        }
+        for t in list["result"]["tools"].as_array().unwrap() {
+            assert_eq!(t["inputSchema"]["type"], "object", "{}", t["name"]);
+        }
+        ok(&mut srv, 3, "novo_desenho", json!({"largura_bastidor": 100, "altura_bastidor": 100}));
+        ok(&mut srv, 4, "adicionar_forma", json!({"tipo": "circulo", "largura": 30, "cor": "#ff0000"}));
+        ok(&mut srv, 5, "adicionar_forma", json!({"tipo": "linha", "pontos": [[-30, 25], [30, 25]], "linha": "cetim", "largura_cetim": 2, "cor": 20}));
+        let listed = ok(&mut srv, 6, "listar_objetos", json!({}));
+        assert!(listed.contains("\"numero\": 2"));
+        // errors come back as tool errors the agent can read
+        let bad = call(&mut srv, 7, "mover_objetos", json!({"objetos": [9], "dx": 1}));
+        assert_eq!(bad["isError"], true);
+        // unknown tool and method
+        let r = srv.handle(&json!({"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": {"name": "nada", "arguments": {}}})).unwrap();
+        assert!(r["error"].is_object());
+        let r = srv.handle(&json!({"jsonrpc": "2.0", "id": 9, "method": "outra/coisa"})).unwrap();
+        assert_eq!(r["error"]["code"], -32601);
+        // preview is a PNG image
+        let pv = call(&mut srv, 10, "previa", json!({"largura_px": 300}));
+        assert_eq!(pv["content"][0]["type"], "image");
+        assert!(pv["content"][0]["data"].as_str().unwrap().starts_with("iVBORw0KGgo"));
+        // export, refuse overwrite, read back
+        let f = tmp("teste.pes");
+        let _ = std::fs::remove_file(&f);
+        ok(&mut srv, 11, "exportar_pes", json!({"caminho": f.to_string_lossy()}));
+        let again = call(&mut srv, 12, "exportar_pes", json!({"caminho": f.to_string_lossy()}));
+        assert_eq!(again["isError"], true, "must not overwrite");
+        let back = pes::read_pes(&std::fs::read(&f).unwrap()).unwrap();
+        assert_eq!(back.runs.len(), 2);
+        ok(&mut srv, 13, "desfazer", json!({}));
+        assert_eq!(srv.items.len(), 1);
+    }
+
+    /// Etapa 10: shapes from the library.
+    #[test]
+    fn library_shapes_by_name() {
+        let mut srv = Server::default();
+        let list = ok(&mut srv, 1, "listar_formas", json!({"categoria": "Corações"}));
+        assert!(list.contains("coracao-vazado") && !list.contains("borboleta"), "{list}");
+        assert!(ok(&mut srv, 2, "listar_formas", json!({"busca": "TULIPA"})).contains("\"total\": 1"));
+        assert!(srv.call("listar_formas", &json!({"categoria": "naves"})).is_err());
+        // one piece, width given: proportion kept, colour applied
+        ok(&mut srv, 3, "adicionar_forma", json!({"tipo": "Coração", "largura": 30, "x": -20, "cor": "#0000ff"}));
+        let b = srv.items[0].bbox();
+        assert!((b.w() - 30.0).abs() < 0.2 && b.h() < 30.0 && (b.center().x + 20.0).abs() < 0.1);
+        let Body::Shape(s) = &srv.items[0].body else { panic!() };
+        assert_eq!(s.sew.fill_color, threads::nearest([0, 0, 255]));
+        assert_eq!(srv.items[0].name, "Coração");
+        // several pieces come grouped, default size 40 mm
+        let msg = ok(&mut srv, 4, "adicionar_forma", json!({"tipo": "flores/tulipa", "x": 30, "nome": "Tulipa do canto"}));
+        assert!(msg.contains("agrupadas"), "{msg}");
+        assert_eq!(srv.items.len(), 4);
+        assert!(srv.items[1..].iter().all(|i| i.group.is_some() && i.group == srv.items[1].group));
+        assert_eq!(srv.items[3].name, "Tulipa do canto 3");
+        let b = srv.bbox_of(&[1, 2, 3]);
+        assert!((b.w().max(b.h()) - 40.0).abs() < 0.3, "{} {}", b.w(), b.h());
+        // a typo suggests names
+        let err = srv.call("adicionar_forma", &json!({"tipo": "borbolet"})).unwrap_err();
+        assert!(err.contains("borboleta"), "{err}");
+        assert_eq!(srv.items.len(), 4);
+    }
+
+    /// Etapa 9: rounded rectangle and arcs keep editable measures.
+    #[test]
+    fn rounded_rect_and_arc_measures() {
+        let mut srv = Server::default();
+        let msg = ok(&mut srv, 1, "adicionar_forma", json!({"tipo": "retangulo", "largura": 40, "altura": 20, "raio_canto": 50, "rotacao": 30}));
+        assert!(msg.contains("arredondado"), "{msg}");
+        ok(&mut srv, 2, "adicionar_forma", json!({"tipo": "leque", "largura": 30, "x": 40}));
+        ok(&mut srv, 3, "adicionar_forma", json!({"tipo": "arco", "largura": 30, "x": -40, "angulo_inicial": 0, "angulo_final": 270}));
+        let Body::Shape(s) = &srv.items[2].body else { panic!() };
+        assert!(!s.is_closed() && s.sew.fill == FillKind::None && s.sew.line != LineKind::None, "open arc must be a line");
+        let list = ok(&mut srv, 4, "listar_objetos", json!({}));
+        assert!(list.contains("raio_canto") && list.contains("leque"), "{list}");
+        // radius clamped to half the short side, and rotation kept
+        let Body::Shape(s) = &srv.items[0].body else { panic!() };
+        let Some(Prim::RoundRect { r, .. }) = s.live_param().map(|p| p.prim) else { panic!() };
+        assert!((r - 10.0).abs() < 1e-9);
+        let before = srv.items[0].bbox();
+        ok(&mut srv, 5, "editar_forma", json!({"objetos": [1], "raio_canto": 0}));
+        let after = srv.items[0].bbox();
+        assert!(after.w() > before.w(), "square corners of a rotated rectangle reach further");
+        assert!((after.center().x - before.center().x).abs() < 1e-6);
+        // moving keeps the measures editable
+        ok(&mut srv, 6, "mover_objetos", json!({"objetos": [2], "dx": 5}));
+        ok(&mut srv, 7, "editar_forma", json!({"objetos": [2], "tipo_arco": "corda", "angulo_final": 90}));
+        let Body::Shape(s) = &srv.items[1].body else { panic!() };
+        assert!(matches!(s.live_param().map(|p| p.prim), Some(Prim::Arc { kind: ArcKind::Chord, .. })));
+        assert!((srv.items[1].bbox().center().x - 45.0).abs() < 15.0);
+        // wrong measure for the kind is refused without changing anything
+        assert!(srv.call("editar_forma", &json!({"objetos": [2], "raio_canto": 3})).is_err());
+        ok(&mut srv, 8, "desfazer", json!({}));
+        let Body::Shape(s) = &srv.items[1].body else { panic!() };
+        assert!(matches!(s.live_param().map(|p| p.prim), Some(Prim::Arc { kind: ArcKind::Fan, .. })));
+    }
+
+    /// Etapas 6-8: lock, weld, intersection, lines, copies, flower, hole.
+    #[test]
+    fn arrange_and_shape_tools() {
+        let mut srv = Server::default();
+        ok(&mut srv, 1, "adicionar_forma", json!({"tipo": "retangulo", "largura": 20, "altura": 20, "x": 0, "y": 0}));
+        ok(&mut srv, 2, "adicionar_forma", json!({"tipo": "retangulo", "largura": 20, "altura": 20, "x": 10, "y": 0}));
+        // locked objects stay out of "todos"
+        ok(&mut srv, 3, "travar_objetos", json!({"objetos": [1]}));
+        assert!(srv.items[0].locked);
+        ok(&mut srv, 4, "mover_objetos", json!({"objetos": "todos", "dx": 5}));
+        assert!((srv.items[0].bbox().center().x).abs() < 1e-6, "locked object moved");
+        assert!((srv.items[1].bbox().center().x - 15.0).abs() < 1e-6);
+        assert!(ok(&mut srv, 6, "listar_objetos", json!({})).contains("travado"));
+        ok(&mut srv, 5, "travar_objetos", json!({"objetos": "todos", "travar": false}));
+        assert!(!srv.items[0].locked);
+        // weld into one, then undo
+        ok(&mut srv, 7, "unir", json!({"objetos": [1, 2]}));
+        assert_eq!(srv.items.len(), 1);
+        assert!((srv.items[0].bbox().w() - 35.0).abs() < 0.1);
+        ok(&mut srv, 8, "desfazer", json!({}));
+        assert_eq!(srv.items.len(), 2);
+        ok(&mut srv, 9, "intersecao", json!({"objetos": [1, 2]}));
+        assert!((srv.items[0].bbox().w() - 5.0).abs() < 0.1);
+        // parallel lines right after the shape
+        let msg = ok(&mut srv, 10, "linhas_paralelas", json!({"objetos": [1], "distancia": 2, "quantidade": 2}));
+        assert!(msg.contains("2 linha"), "{msg}");
+        assert_eq!(srv.items.len(), 3);
+        ok(&mut srv, 11, "regiao_para_linha", json!({"objetos": [1]}));
+        let Body::Shape(sh) = &srv.items[0].body else { panic!() };
+        assert_eq!(sh.sew.fill, FillKind::None);
+        ok(&mut srv, 12, "dividir_no_ponto", json!({"objeto": 1, "ponto": 2}));
+        let Body::Shape(sh) = &srv.items[0].body else { panic!() };
+        assert!(!sh.paths[0].closed);
+        // copies
+        ok(&mut srv, 13, "novo_desenho", json!({}));
+        ok(&mut srv, 14, "adicionar_forma", json!({"tipo": "elipse", "largura": 6, "altura": 14, "x": 0, "y": -20}));
+        ok(&mut srv, 15, "copiar_em_grade", json!({"objetos": [1], "linhas": 2, "colunas": 3}));
+        assert_eq!(srv.items.len(), 6);
+        ok(&mut srv, 16, "copiar_em_linha", json!({"objetos": [1], "quantidade": 2, "angulo": 90}));
+        ok(&mut srv, 17, "copiar_espelhado", json!({"objetos": [1], "lado": "esquerda"}));
+        ok(&mut srv, 18, "copiar_em_circulo", json!({"objetos": [1], "quantidade": 8, "raio": 25}));
+        assert_eq!(srv.items.len(), 6 + 2 + 1 + 7);
+        assert_eq!(call(&mut srv, 19, "copiar_espelhado", json!({"objetos": [1], "lado": "meio"}))["isError"], true);
+        ok(&mut srv, 20, "novo_desenho", json!({}));
+        ok(&mut srv, 21, "adicionar_forma", json!({"tipo": "elipse", "largura": 6, "altura": 14, "x": 0, "y": -10}));
+        let msg = ok(&mut srv, 22, "padrao_floral", json!({"objetos": [1], "petalas": 6}));
+        assert!(msg.contains("unida"), "{msg}");
+        assert_eq!(srv.items.len(), 1);
+        // hole sewing is a sewing option
+        ok(&mut srv, 23, "definir_costura", json!({"objetos": [1], "furo": true}));
+        let Body::Shape(sh) = &srv.items[0].body else { panic!() };
+        assert!(sh.sew.skip_under);
+    }
+
+    #[test]
+    fn manual_lines_are_checked() {
+        let mut srv = Server::default();
+        ok(&mut srv, 1, "adicionar_forma", json!({"tipo": "retangulo", "largura": 40, "altura": 10}));
+        let msg = ok(&mut srv, 2, "definir_costura", json!({"objetos": [1], "linhas_orientacao": [[-15, -8, -12, 8], [-14, -8, -11, 8], [10, -8, 14, 8], [0, 0, 5, 20]]}));
+        assert!(msg.contains("2 recusada"), "{msg}");
+        assert!(msg.contains("4 recusada"), "{msg}");
+        let Body::Shape(sh) = &srv.items[0].body else { panic!() };
+        assert_eq!(sh.guides.len(), 2);
+        assert_eq!(sh.sew.dir_mode, DirMode::Manual);
+    }
+
+    #[test]
+    fn knife_cuts_objects_in_pieces() {
+        let mut srv = Server::default();
+        ok(&mut srv, 1, "adicionar_forma", json!({"tipo": "circulo", "largura": 30}));
+        ok(&mut srv, 2, "adicionar_forma", json!({"tipo": "retangulo", "x": 40, "largura": 10, "altura": 10}));
+        let msg = ok(&mut srv, 3, "cortar_com_faca", json!({"linha": [0, -25, 0, 25]}));
+        assert!(msg.contains("pedaços 1–2"), "{msg}");
+        assert_eq!(srv.items.len(), 3);
+        // a line that stays inside cuts nothing and says why
+        let r = call(&mut srv, 4, "cortar_com_faca", json!({"linha": [[-2, 0], [2, 0]]}));
+        assert_eq!(r["isError"], true);
+        // a zigzag through the rectangle (now object 3)
+        ok(&mut srv, 5, "cortar_com_faca", json!({"objetos": [3], "linha": [[35, -10], [40, 0], [45, 10]]}));
+        assert_eq!(srv.items.len(), 4);
+    }
+
+    /// The acceptance test from the plan: an original flower made only with
+    /// the tools (petals in two tones, centre, leaves with manual direction,
+    /// satin stem), exported and read back; preview in shots/flor_mcp.png.
+    #[test]
+    fn agent_draws_a_flower() {
+        let mut srv = Server::default();
+        ok(&mut srv, 1, "novo_desenho", json!({"largura_bastidor": 100, "altura_bastidor": 100, "nome": "flor"}));
+        // stem and leaves first (behind)
+        ok(&mut srv, 2, "adicionar_forma", json!({"tipo": "curva", "pontos": [[0, 8], [-3, 22], [2, 36], [0, 44]], "linha": "cetim", "largura_cetim": 2.5, "cor": "#2e7d32", "nome": "Caule"}));
+        let leaf = |srv: &mut Server, id: u64, cx: f64, ang: f64| {
+            ok(srv, id, "adicionar_forma", json!({"tipo": "elipse", "x": cx, "y": 30, "largura": 22, "altura": 9, "rotacao": ang, "cor": "#43a047", "nome": "Folha"}));
+            let n = srv.items.len();
+            let (s, c) = ang.to_radians().sin_cos();
+            // lines across the leaf, slanted like veins
+            let lines: Vec<Value> = [-6.0, 0.0, 6.0]
+                .iter()
+                .map(|t: &f64| {
+                    let m = p(cx + t * c, 30.0 + t * s);
+                    let d = p(-s, c).rotate(0.5 * t.signum());
+                    json!([m.x - d.x * 9.0, m.y - d.y * 9.0, m.x + d.x * 9.0, m.y + d.y * 9.0])
+                })
+                .collect();
+            ok(srv, id + 1, "definir_costura", json!({"objetos": [n], "linhas_orientacao": lines}))
+        };
+        leaf(&mut srv, 3, -11.0, -25.0);
+        leaf(&mut srv, 5, 11.0, 25.0);
+        // petals: back ring darker, front ring lighter
+        let mut svg = String::from(r#"<svg xmlns="http://www.w3.org/2000/svg" width="60mm" height="60mm" viewBox="-30 -30 60 60">"#);
+        for k in 0..8 {
+            let a = k as f64 * 45.0 + 22.5;
+            svg.push_str(&format!(r##"<ellipse cx="0" cy="-15" rx="6" ry="13" fill="#c2185b" transform="rotate({a})"/>"##));
+        }
+        for k in 0..8 {
+            let a = k as f64 * 45.0;
+            svg.push_str(&format!(r##"<ellipse cx="0" cy="-12" rx="5" ry="11" fill="#f48fb1" transform="rotate({a})"/>"##));
+        }
+        svg.push_str(r##"<circle cx="0" cy="0" r="7" fill="#fbc02d"/></svg>"##);
+        let msg = ok(&mut srv, 7, "adicionar_svg", json!({"svg": svg, "centro_x": 0, "centro_y": -10, "nome": "Pétala", "agrupar": true}));
+        assert!(msg.contains("Objeto(s) criado(s)"));
+        let st = ok(&mut srv, 8, "estatisticas", json!({}));
+        assert!(st.contains("\"cabe_no_bastidor\": true"), "{st}");
+        let pv = call(&mut srv, 9, "previa", json!({"largura_px": 700}));
+        let data = pv["content"][0]["data"].as_str().unwrap().to_string();
+        let _ = std::fs::create_dir_all("shots");
+        let png = render::png(&render::render(&srv.runs(), &render::View { area: BBox { min: p(-45.0, -45.0), max: p(45.0, 50.0) }, width_px: 700, realistic: true, hoop: None }));
+        std::fs::write("shots/flor_mcp.png", png).unwrap();
+        assert!(data.len() > 1000);
+        let f = tmp("flor.pes");
+        let _ = std::fs::remove_file(&f);
+        ok(&mut srv, 10, "exportar_pes", json!({"caminho": f.to_string_lossy()}));
+        let back = pes::read_pes(&std::fs::read(&f).unwrap()).unwrap();
+        let mut colors: Vec<u8> = back.runs.iter().map(|r| r.color).collect();
+        colors.sort();
+        colors.dedup();
+        assert!(colors.len() >= 4, "colours: {colors:?}");
+        let n: usize = back.runs.iter().map(|r| r.segs.iter().map(|s| s.len()).sum::<usize>()).sum();
+        assert!(n > 3000, "only {n} stitches");
+    }
+}

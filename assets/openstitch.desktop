@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Name=OpenStitch
+GenericName=Editor de bordados
+GenericName[en]=Embroidery editor
+Comment=Crie e edite matrizes de bordado e exporte em PES
+Comment[en]=Create and edit embroidery designs and export them as PES
+Exec=openstitch %F
+Icon=openstitch
+Terminal=false
+Categories=Graphics;VectorGraphics;
+Keywords=bordado;embroidery;pes;matriz;costura;
+MimeType=image/svg+xml;image/png;image/jpeg;
+StartupWMClass=openstitch

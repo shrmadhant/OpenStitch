@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" width="100" height="100">
+  <title>Estrela cadente</title>
+  <path fill="#fbc02d" fill-rule="evenodd" d="M72 6 L77.29 20.72 L92.92 21.2 L80.56 30.78 L84.93 45.8 L72 37 L59.07 45.8 L63.44 30.78 L51.08 21.2 L66.71 20.72 Z"/>
+  <path fill="#fdd835" fill-rule="evenodd" d="M41.87 41.87 L45.4 45.4 L18.18 69.09 Z"/>
+  <path fill="#fdd835" fill-rule="evenodd" d="M48.23 48.23 L51.77 51.77 L17.47 82.53 Z"/>
+  <path fill="#fdd835" fill-rule="evenodd" d="M54.6 54.6 L58.13 58.13 L30.91 81.82 Z"/>
+</svg>

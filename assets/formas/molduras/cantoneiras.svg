@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" width="100" height="100">
+  <title>Cantoneiras</title>
+  <path fill="#8e24aa" fill-rule="evenodd" d="M5 5 L35 5 L35 13 L13 13 L13 35 L5 35 Z"/>
+  <path fill="#8e24aa" fill-rule="evenodd" d="M5 95 L35 95 L35 87 L13 87 L13 65 L5 65 Z"/>
+  <path fill="#8e24aa" fill-rule="evenodd" d="M95 5 L65 5 L65 13 L87 13 L87 35 L95 35 Z"/>
+  <path fill="#8e24aa" fill-rule="evenodd" d="M95 95 L65 95 L65 87 L87 87 L87 65 L95 65 Z"/>
+</svg>

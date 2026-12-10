@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <title>OpenStitch</title>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#34495e"/>
+      <stop offset="1" stop-color="#1f2a36"/>
+    </linearGradient>
+    <linearGradient id="wood" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#e2b77a"/>
+      <stop offset="1" stop-color="#a8743c"/>
+    </linearGradient>
+    <clipPath id="fabric">
+      <circle cx="128" cy="134" r="78"/>
+    </clipPath>
+  </defs>
+  <rect x="8" y="8" width="240" height="240" rx="52" fill="url(#bg)"/>
+  <!-- hoop screw -->
+  <rect x="114" y="28" width="28" height="22" rx="5" fill="#8d6230"/>
+  <rect x="120" y="20" width="16" height="12" rx="3" fill="#c9c9c9"/>
+  <!-- fabric -->
+  <circle cx="128" cy="134" r="84" fill="#f6f1e7"/>
+  <g clip-path="url(#fabric)">
+    <!-- satin leaf: short slanted stitches -->
+    <g stroke="#2e9e6b" stroke-width="5" stroke-linecap="round">
+      <path d="M78 176 L92 160"/><path d="M84 182 L100 164"/><path d="M92 186 L108 168"/>
+      <path d="M100 188 L116 170"/><path d="M110 188 L124 170"/><path d="M120 186 L132 168"/>
+      <path d="M130 182 L140 164"/><path d="M140 176 L148 158"/>
+    </g>
+    <!-- running stitch S curve -->
+    <path d="M150 74 C 96 74, 92 118, 128 128 C 166 138, 164 182, 110 186" fill="none" stroke="#e5484d" stroke-width="7" stroke-linecap="round" stroke-dasharray="14 9"/>
+  </g>
+  <!-- hoop ring -->
+  <circle cx="128" cy="134" r="84" fill="none" stroke="url(#wood)" stroke-width="16"/>
+  <circle cx="128" cy="134" r="92" fill="none" stroke="#7a5228" stroke-width="2" opacity="0.6"/>
+  <!-- needle and thread -->
+  <path d="M150 74 C 176 66, 196 84, 200 110" fill="none" stroke="#e5484d" stroke-width="4" stroke-linecap="round"/>
+  <g transform="rotate(38 206 150)">
+    <rect x="202" y="96" width="9" height="98" rx="4.5" fill="#d9dde3" stroke="#8a929c" stroke-width="2"/>
+    <rect x="204.5" y="102" width="4" height="16" rx="2" fill="#1f2a36"/>
+  </g>
+</svg>

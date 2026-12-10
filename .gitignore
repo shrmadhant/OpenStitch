@@ -1,0 +1,46 @@
+# Rust build output (several GB; rebuilt by cargo)
+/target/
+**/*.rs.bk
+*.pdb
+
+# Screenshots and test pictures the app writes
+/shots/
+
+# Never commit third-party programs, installers or sample collections
+*.exe
+*.dll
+*.msi
+*.zip
+reference/
+original/
+samples/
+/dist/
+
+# Embroidery files made while testing (keep test samples in a folder you add on purpose)
+/*.pes
+/*.pec
+/*.bordado
+
+# Our internal working notes: plans, roadmap, comparison list, release
+# checklist and the sources of each value. They stay on the development
+# computer; the program doesn't need any of them to build or run.
+/PLANO.md
+/ROTEIRO.md
+/FUNCOES.md
+/RELEASE.md
+/MECHANICS.md
+/mechanics.json
+
+# This computer's build setup (a linker driver for machines without a C
+# compiler); everyone else builds with the normal cargo setup.
+/.cargo/
+/tools/zigcc.sh
+
+# Editors and operating systems
+.vscode/
+.idea/
+*.swp
+*.kate-swp
+*~
+.DS_Store
+Thumbs.db

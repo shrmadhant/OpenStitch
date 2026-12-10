@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" width="100" height="100">
+  <title>Divisa dupla</title>
+  <path fill="#00897b" fill-rule="evenodd" d="M2 20 L23 20 L44 50 L23 80 L2 80 L23 50 Z"/>
+  <path fill="#00897b" fill-rule="evenodd" d="M44 20 L65 20 L86 50 L65 80 L44 80 L65 50 Z"/>
+</svg>
