@@ -64,6 +64,17 @@ objeto por objeto e exporta arquivos **PES** para máquinas de bordar.
 - **Configurações** (Arquivo → Configurações): tema, bastidor padrão, agente de
   IA e as linhas de comando de cada agente. As unidades e a calibração da tela
   (aba Exibir) também ficam guardadas.
+- **Do seu jeito**
+  - cortes de linha configuráveis: escolha em que saltos cortar e a partir de
+    quantos milímetros;
+  - atalhos de teclado próprios e barra de acesso rápido personalizável;
+  - painel de costura no modo **Iniciante** (só os ajustes principais) ou
+    **Especialista** (todos os ajustes);
+  - painéis laterais que encaixam à esquerda ou à direita, soltam numa janela
+    ou se escondem sozinhos na borda;
+  - tela de início com escolha de bastidor e lista de arquivos abertos
+    recentemente;
+  - cópia de recuperação automática, sem mexer no seu arquivo.
 
 Os valores padrão de costura são os usuais para um tecido médio: ponto corrido
 de 2 mm, cetim de 2 mm com 4,5 linhas/mm, preenchimento de 4,5 linhas/mm com
@@ -165,6 +176,8 @@ perguntar com a ferramenta `conexao`. Para abrir já permitindo só daquela vez:
 
 ## Atalhos
 
+Os atalhos podem ser alterados em **Arquivo → Configurações → Atalhos de teclado**.
+
 | Atalho | Ação |
 |---|---|
 | Ctrl+O | Importar arquivo |
@@ -246,6 +259,8 @@ script para se encontrar nomes de outros programas ou marcas no pacote.
 | `src/arrange.rs` | posições das cópias espelhada, em linha, em grade, em círculo e floral |
 | `src/ops.rs` | edições usadas pela tela e pelo agente: unir, dividir no ponto, travar, cópias |
 | `src/filedlg.rs` | janela de arquivos |
+| `src/keys.rs` | atalhos de teclado e barra de acesso rápido |
+| `src/autosave.rs` | cópias de recuperação automática |
 | `LICENSE`, `NOTICE`, `tools/licencas.py` | licença Apache-2.0, aviso de autoria e a lista de licenças das bibliotecas para a release |
 
 ## Licença

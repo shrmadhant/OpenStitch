@@ -43,6 +43,9 @@ description: Cores da cartela, ordem de costura, conferência (prévia e estatí
   sobreposições erradas, cores e direção dos pontos. `salvar_em` grava o PNG.
 - `estatisticas`: pontos (até ~30–40 mil é um bordado médio), trocas de cor,
   cortes, tamanho, se cabe no bastidor e tempo estimado.
+- `cortes_de_linha` ajusta quando a máquina corta nos saltos (`sempre`,
+  `entre_objetos` ou `nunca`) e o salto mínimo (2–50 mm): menos cortes poupam
+  tempo de máquina, deixando a linha para aparar à mão.
 - `centralizar` leva o desenho para o centro do bastidor.
 
 ## Gravar

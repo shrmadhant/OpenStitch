@@ -45,6 +45,7 @@ fn to_units(runs: &[Run]) -> Vec<Run> {
                 .iter()
                 .map(|s| s.iter().map(|q| p(((q.x - c.x) * 10.0).round(), ((q.y - c.y) * 10.0).round())).collect())
                 .collect(),
+            uncut: r.uncut.clone(),
         })
         .collect()
 }
@@ -349,7 +350,7 @@ pub fn read_pes(data: &[u8]) -> Result<Loaded, String> {
     let mut runs: Vec<Run> = Vec::new();
     let mut ci = 0usize;
     let col = |ci: usize| colors.get(ci).copied().unwrap_or(20).clamp(1, 64);
-    runs.push(Run { color: col(0), segs: vec![Vec::new()] });
+    runs.push(Run::new(col(0), vec![Vec::new()]));
     let (mut x, mut y) = (0i32, 0i32);
     let mut guard = 0usize;
     loop {
@@ -365,7 +366,7 @@ pub fn read_pes(data: &[u8]) -> Result<Loaded, String> {
             rd(&mut i);
             rd(&mut i);
             ci += 1;
-            runs.push(Run { color: col(ci), segs: vec![Vec::new()] });
+            runs.push(Run::new(col(ci), vec![Vec::new()]));
             continue;
         }
         let (dx, fx) = if b1 & 0x80 != 0 {
@@ -500,8 +501,8 @@ mod tests {
     #[test]
     fn round_trip() {
         let runs = vec![
-            Run { color: 5, segs: vec![vec![p(0.0, 0.0), p(5.0, 0.0), p(5.0, 5.0), p(30.0, 5.0)]] },
-            Run { color: 13, segs: vec![vec![p(10.0, 10.0), p(12.0, 11.0)], vec![p(40.0, 40.0), p(41.0, 41.0)]] },
+            Run::new(5, vec![vec![p(0.0, 0.0), p(5.0, 0.0), p(5.0, 5.0), p(30.0, 5.0)]]),
+            Run::new(13, vec![vec![p(10.0, 10.0), p(12.0, 11.0)], vec![p(40.0, 40.0), p(41.0, 41.0)]]),
         ];
         let data = write_pes(&runs, "teste");
         assert!(data.starts_with(b"#PES0001"));
@@ -515,5 +516,58 @@ mod tests {
         assert!((first[0].x - (-20.5)).abs() < 0.11, "{:?}", first[0]);
         let last = l.runs[0].segs[0].last().unwrap();
         assert!((last.x - 9.5).abs() < 0.11);
+    }
+
+    #[test]
+    fn uncut_jump_writes_plain_jump_flag() {
+        let jump_flags_after_first_stitch = |data: &[u8]| -> Vec<u8> {
+            let pec = u32::from_le_bytes([data[8], data[9], data[10], data[11]]) as usize;
+            let mut i = pec + 532;
+            let mut seen_stitch = false;
+            let mut flags = Vec::new();
+            while i < data.len() {
+                let b1 = data[i];
+                i += 1;
+                if b1 == 0xFF {
+                    break;
+                }
+                if b1 == 0xFE {
+                    i += 2;
+                    continue;
+                }
+                let fx = if b1 & 0x80 != 0 {
+                    i += 1;
+                    b1 & 0x30
+                } else {
+                    0
+                };
+                let c1 = data[i];
+                i += 1;
+                let fy = if c1 & 0x80 != 0 {
+                    i += 1;
+                    c1 & 0x30
+                } else {
+                    0
+                };
+                let f = fx | fy;
+                if f == 0 {
+                    seen_stitch = true;
+                } else if seen_stitch {
+                    flags.push(f);
+                }
+            }
+            flags
+        };
+
+        let segs = vec![vec![p(0.0, 0.0), p(5.0, 0.0)], vec![p(25.0, 0.0), p(30.0, 0.0)]];
+        // trimmed jump -> flag 0x20
+        let trimmed = write_pes(&[Run::new(5, segs.clone())], "corte");
+        let f_trim = jump_flags_after_first_stitch(&trimmed);
+        assert!(!f_trim.is_empty() && f_trim.iter().all(|&f| f == 0x20), "{f_trim:?}");
+
+        // uncut jump -> plain jump flag 0x10
+        let uncut = write_pes(&[Run { color: 5, segs, uncut: vec![1] }], "salto");
+        let f_uncut = jump_flags_after_first_stitch(&uncut);
+        assert!(!f_uncut.is_empty() && f_uncut.iter().all(|&f| f == 0x10), "{f_uncut:?}");
     }
 }

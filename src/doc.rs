@@ -167,11 +167,21 @@ impl Shape {
     }
 }
 
-/// A run of stitches in one colour; each inner list is sewn without a trim.
+/// A run of stitches in one colour; each inner list is sewn without a trim,
+/// unless its index is in `uncut` (reached by a plain jump without cutting).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Run {
     pub color: u8,
     pub segs: Vec<Vec<P>>,
+    /// indices of `segs` reached by a plain jump without cutting the thread
+    #[serde(skip)]
+    pub uncut: Vec<usize>,
+}
+
+impl Run {
+    pub fn new(color: u8, segs: Vec<Vec<P>>) -> Run {
+        Run { color, segs, uncut: Vec::new() }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -351,6 +361,70 @@ impl RulerGuides {
     }
 }
 
+/// When the machine should cut the thread on jumps within the same colour.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TrimWhen {
+    #[serde(rename = "sempre")]
+    Always,
+    #[serde(rename = "entre_objetos")]
+    BetweenObjects,
+    #[serde(rename = "nunca")]
+    Never,
+}
+
+impl TrimWhen {
+    pub const ALL: [TrimWhen; 3] = [TrimWhen::Always, TrimWhen::BetweenObjects, TrimWhen::Never];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            TrimWhen::Always => "sempre",
+            TrimWhen::BetweenObjects => "entre_objetos",
+            TrimWhen::Never => "nunca",
+        }
+    }
+
+    pub fn from_key(s: &str) -> Option<TrimWhen> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "sempre" => Some(TrimWhen::Always),
+            "entre_objetos" => Some(TrimWhen::BetweenObjects),
+            "nunca" => Some(TrimWhen::Never),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            TrimWhen::Always => "Em todo salto",
+            TrimWhen::BetweenObjects => "Só entre objetos diferentes",
+            TrimWhen::Never => "Nunca",
+        }
+    }
+}
+
+pub const TRIM_MIN_RANGE: (f64, f64) = (2.0, 50.0);
+
+/// Thread cut rule for jumps within a colour block.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Trims {
+    pub quando: TrimWhen,
+    pub minimo_mm: f64,
+}
+
+impl Default for Trims {
+    fn default() -> Self {
+        Trims { quando: TrimWhen::Always, minimo_mm: TRIM_MIN_RANGE.0 }
+    }
+}
+
+impl Trims {
+    pub fn clamped(self) -> Trims {
+        let d = Trims::default();
+        let minimo_mm = if self.minimo_mm.is_finite() { self.minimo_mm } else { d.minimo_mm }.clamp(TRIM_MIN_RANGE.0, TRIM_MIN_RANGE.1);
+        Trims { quando: self.quando, minimo_mm }
+    }
+}
+
 /// What a project file holds.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Project {
@@ -360,6 +434,9 @@ pub struct Project {
     /// projects saved before guides existed have none
     #[serde(default, skip_serializing_if = "RulerGuides::is_empty")]
     pub guias: RulerGuides,
+    /// thread cut rule; older projects open with the default
+    #[serde(default)]
+    pub cortes: Trims,
 }
 
 impl Shape {

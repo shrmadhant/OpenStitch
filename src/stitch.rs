@@ -458,38 +458,56 @@ fn parts_with_holes(items: &[Item], k: usize, above: &[usize]) -> Parts {
 
 /// Collect the visible items into colour runs, joining pieces of the same
 /// colour, adding lock stitches and splitting long stitches.
-pub fn build_runs(items: &[Item], cache: &mut Cache) -> Vec<Run> {
-    let mut runs: Vec<Run> = Vec::new();
+pub fn build_runs(items: &[Item], cache: &mut Cache, trims: &Trims) -> Vec<Run> {
+    let trims = trims.clamped();
+    // collect pieces together with the index of the item they came from
+    let mut raw: Vec<(u8, Vec<(Vec<P>, usize)>)> = Vec::new();
     for (k, it) in items.iter().enumerate().filter(|(_, i)| i.visible) {
         let parts = match holes_above(items, k) {
             Some((key, above)) => cache.get_with(key, || parts_with_holes(items, k, &above)).clone(),
             None => cache.get(it).clone(),
         };
         for (color, pieces) in parts {
-            let pieces: Vec<Vec<P>> = pieces.into_iter().filter(|s| !s.is_empty()).collect();
+            let pieces: Vec<(Vec<P>, usize)> = pieces.into_iter().filter(|s| !s.is_empty()).map(|s| (s, k)).collect();
             if pieces.is_empty() {
                 continue;
             }
-            match runs.last_mut() {
-                Some(r) if r.color == color => r.segs.extend(pieces),
-                _ => runs.push(Run { color, segs: pieces }),
+            match raw.last_mut() {
+                Some((c, segs)) if *c == color => segs.extend(pieces),
+                _ => raw.push((color, pieces)),
             }
         }
     }
     cache.retain(items);
-    for r in &mut runs {
-        // join pieces separated by a short gap
-        let mut joined: Vec<Vec<P>> = Vec::new();
-        for s in r.segs.drain(..) {
+    let mut runs: Vec<Run> = Vec::with_capacity(raw.len());
+    for (color, pieces) in raw {
+        // join pieces separated by a short gap; track start and end item owners
+        let mut joined: Vec<(Vec<P>, usize, usize)> = Vec::new();
+        for (s, owner) in pieces {
             if let Some(last) = joined.last_mut() {
-                if last.last().unwrap().dist(s[0]) <= CONNECT_GAP {
-                    last.extend(s);
+                if last.0.last().unwrap().dist(s[0]) <= CONNECT_GAP {
+                    last.0.extend(s);
+                    last.2 = owner;
                     continue;
                 }
             }
-            joined.push(s);
+            joined.push((s, owner, owner));
         }
-        r.segs = joined.into_iter().map(|s| finish_seg(&s)).collect();
+        let mut uncut: Vec<usize> = Vec::new();
+        for k in 1..joined.len() {
+            let dist = joined[k - 1].0.last().unwrap().dist(joined[k].0[0]);
+            let diff_obj = joined[k - 1].2 != joined[k].1;
+            let want = match trims.quando {
+                TrimWhen::Always => true,
+                TrimWhen::BetweenObjects => diff_obj,
+                TrimWhen::Never => false,
+            };
+            if !(want && dist >= trims.minimo_mm) {
+                uncut.push(k);
+            }
+        }
+        let segs = joined.into_iter().map(|(s, _, _)| finish_seg(&s)).collect();
+        runs.push(Run { color, segs, uncut });
     }
     runs
 }
@@ -555,7 +573,7 @@ pub fn to_stream(runs: &[Run]) -> Vec<Cmd> {
                 continue;
             }
             let target = seg[0];
-            let trim = !first && si > 0;
+            let trim = !first && si > 0 && r.uncut.binary_search(&si).is_err();
             let d = pos.dist(target);
             if d > 1e-9 {
                 let n = (d / MAX_STITCH).ceil().max(1.0) as usize;
@@ -586,7 +604,7 @@ pub fn stats(runs: &[Run]) -> Stats {
     let mut n = 0;
     let mut j = 0;
     for r in runs {
-        j += r.segs.len();
+        j += r.segs.len().saturating_sub(1).saturating_sub(r.uncut.len());
         for s in &r.segs {
             n += s.len();
             for q in s {
@@ -594,7 +612,7 @@ pub fn stats(runs: &[Run]) -> Stats {
             }
         }
     }
-    Stats { stitches: n, jumps: j.saturating_sub(runs.len()), colors: runs.len(), bbox: b }
+    Stats { stitches: n, jumps: j, colors: runs.len(), bbox: b }
 }
 
 #[cfg(test)]
@@ -613,12 +631,13 @@ mod tests {
         };
         let mut items = vec![sq(p(0.0, 0.0), 20.0, 1), sq(p(0.0, 0.0), 12.0, 2)];
         let mut cache = Cache::default();
-        let full = count(&build_runs(&items, &mut cache), 1);
+        let def = Trims::default();
+        let full = count(&build_runs(&items, &mut cache, &def), 1);
         if let Body::Shape(s) = &mut items[0].body {
             s.sew.skip_under = true;
         }
         items[0].touch();
-        let runs = build_runs(&items, &mut cache);
+        let runs = build_runs(&items, &mut cache, &def);
         let holed = count(&runs, 1);
         assert!(holed < full, "{holed} vs {full}");
         // no needle point well inside the top square (it covers 24 mm, the
@@ -627,7 +646,57 @@ mod tests {
         assert_eq!(inside, 0, "{inside} points under the top piece");
         // moving the top piece away brings the stitches back
         items[1].transform(&Affine::translate(100.0, 0.0));
-        let back = count(&build_runs(&items, &mut cache), 1);
+        let back = count(&build_runs(&items, &mut cache, &def), 1);
         assert!(back > full * 9 / 10, "{back} vs {full}");
+    }
+
+    fn seg_item(name: &str, color: u8, segs: Vec<Vec<P>>) -> Item {
+        Item::stitches(name, vec![Run::new(color, segs)])
+    }
+
+    #[test]
+    fn configurable_trims() {
+        // item 0 has two pieces 10 mm apart; item 1 (same colour) starts 25 mm away
+        let items = vec![
+            seg_item("A", 5, vec![vec![p(0.0, 0.0), p(5.0, 0.0)], vec![p(15.0, 0.0), p(20.0, 0.0)]]),
+            seg_item("B", 5, vec![vec![p(45.0, 0.0), p(50.0, 0.0)]]),
+        ];
+        let mut cache = Cache::default();
+
+        // default: Always, 2 mm -> both jumps are trimmed (same stream as before)
+        let def_runs = build_runs(&items, &mut cache, &Trims::default());
+        assert_eq!(def_runs.len(), 1);
+        assert!(def_runs[0].uncut.is_empty());
+        assert_eq!(stats(&def_runs).jumps, 2);
+        let plain_run = vec![Run::new(def_runs[0].color, def_runs[0].segs.clone())];
+        assert_eq!(to_stream(&def_runs), to_stream(&plain_run));
+        assert_eq!(crate::render::cut_points(&to_stream(&def_runs)).len(), 2);
+
+        // Never: no trimmed jumps at all
+        let never_runs = build_runs(&items, &mut cache, &Trims { quando: TrimWhen::Never, minimo_mm: 2.0 });
+        assert_eq!(never_runs[0].uncut, vec![1, 2]);
+        assert_eq!(stats(&never_runs).jumps, 0);
+        let never_stream = to_stream(&never_runs);
+        assert!(!never_stream.iter().any(|c| matches!(c, Cmd::Jump(_, true))));
+        assert!(crate::render::cut_points(&never_stream).is_empty());
+
+        // BetweenObjects: cuts only at the object change (piece 2), not inside item 0 (piece 1)
+        let between_runs = build_runs(&items, &mut cache, &Trims { quando: TrimWhen::BetweenObjects, minimo_mm: 2.0 });
+        assert_eq!(between_runs[0].uncut, vec![1]);
+        assert_eq!(stats(&between_runs).jumps, 1);
+        let between_cuts = crate::render::cut_points(&to_stream(&between_runs));
+        assert_eq!(between_cuts.len(), 1);
+        assert!(between_cuts[0].1.dist(p(20.0, 0.0)) < 1e-6);
+
+        // minimum jump length respected: 15 mm skips the 10 mm jump, keeps the 25 mm jump
+        let min_runs = build_runs(&items, &mut cache, &Trims { quando: TrimWhen::Always, minimo_mm: 15.0 });
+        assert_eq!(min_runs[0].uncut, vec![1]);
+        assert_eq!(stats(&min_runs).jumps, 1);
+        assert_eq!(crate::render::cut_points(&to_stream(&min_runs)).len(), 1);
+
+        // 30 mm skips both 10 mm and 25 mm jumps
+        let min_big = build_runs(&items, &mut cache, &Trims { quando: TrimWhen::Always, minimo_mm: 30.0 });
+        assert_eq!(min_big[0].uncut, vec![1, 2]);
+        assert_eq!(stats(&min_big).jumps, 0);
     }
 }

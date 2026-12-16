@@ -180,7 +180,8 @@ de `adicionar_svg`.
 | `copiar_em_circulo` | cópias em volta de um círculo ou elipse; o original fica no alto | `objetos*`, `quantidade` (conta o original, padrão 6), `raio` ou `raio_x`/`raio_y`, `girar` (padrão true) |
 | `padrao_floral` | uma pétala vira flor: cópias giradas em volta de um centro logo abaixo dela, unidas numa forma | `objetos*`, `petalas` (padrão 6), `distancia` (mm), `unir` (padrão true) |
 | `desfazer` | desfaz a última alteração | — |
-| `estatisticas` | pontos, cores, cortes, tamanho, tempo | — |
+| `estatisticas` | pontos, cores, cortes (e a regra atual), tamanho, tempo | — |
+| `cortes_de_linha` | consulta ou muda quando a máquina corta a linha nos saltos (sem corte, a linha fica para aparar à mão; cada corte toma tempo) | `quando` (`sempre`/`entre_objetos`/`nunca`), `minimo_mm` (2–50) |
 | `previa` | imagem PNG do bordado (com visual realista ajustável, cortes/saltos e imagem de fundo opcional para comparação) | `realista`, `largura_px`, `area` (desenho/bastidor), `espessura_linha_mm`, `brilho`, `luz_graus`, `cortes`, `saltos`, `imagem_fundo` (`caminho*`, `largura_mm`, `centro_x`, `centro_y`, `opacidade`, `por_cima`), `salvar_em`, `sobrescrever` |
 | `salvar_projeto` | grava o projeto editável (.bordado) | `caminho*`, `sobrescrever` |
 | `exportar_pes` | grava o PES para a máquina | `caminho*`, `sobrescrever` |

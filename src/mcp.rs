@@ -28,6 +28,8 @@ pub struct Server {
     pub name: String,
     /// guide lines pulled from the rulers (kept with the project)
     pub guides: RulerGuides,
+    /// thread cut rule (kept with the project)
+    pub trims: Trims,
     undo: Vec<Vec<Item>>,
     cache: stitch::Cache,
     /// the agent server's link to an open window (None inside the window itself)
@@ -122,7 +124,7 @@ impl Server {
 
     /// A server working on a given document (the window lends its own).
     pub fn with_doc(items: Vec<Item>, hoop: Hoop, name: String) -> Self {
-        Server { items, hoop, name, guides: RulerGuides::default(), undo: Vec::new(), cache: stitch::Cache::default(), link: None, last_live: None }
+        Server { items, hoop, name, guides: RulerGuides::default(), trims: Trims::default(), undo: Vec::new(), cache: stitch::Cache::default(), link: None, last_live: None }
     }
 
     /// Give the document back.
@@ -167,7 +169,7 @@ impl Server {
     }
 
     pub fn runs(&mut self) -> Vec<Run> {
-        stitch::build_runs(&self.items, &mut self.cache)
+        stitch::build_runs(&self.items, &mut self.cache, &self.trims)
     }
 
     /// Call one tool.
@@ -215,6 +217,7 @@ impl Server {
             "padrao_floral" => self.t_floral(a),
             "linhas_guia" => self.t_guides(a),
             "medir" => self.t_measure(a),
+            "cortes_de_linha" => self.t_trims(a),
             "ajuda" => Ok(vec![text_content(GUIDE)]),
             "conexao" => Ok(vec![text_content(LIVE_ON)]),
             _ => Err(format!("ferramenta desconhecida: {name}")),
@@ -307,6 +310,7 @@ impl Server {
         self.checkpoint();
         self.items.clear();
         self.guides = RulerGuides::default();
+        self.trims = Trims::default();
         self.hoop = Hoop { w, h };
         self.name = string(a, "nome").unwrap_or_else(|| "Sem título".into());
         Ok(vec![text_content(format!(
@@ -327,6 +331,7 @@ impl Server {
         let name = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "importado".into());
         let mut hoop = None;
         let mut guides = None;
+        let mut trims = None;
         let new: Vec<Item> = match ext.as_str() {
             "pes" | "pec" => {
                 let l = pes::read_pes(&data)?;
@@ -364,6 +369,7 @@ impl Server {
                 let p: Project = serde_json::from_slice(&data).map_err(|e| format!("projeto inválido: {e}"))?;
                 hoop = Some(p.hoop);
                 guides = Some(p.guias);
+                trims = Some(p.cortes.clamped());
                 p.items
             }
             _ => return Err("tipo de arquivo não suportado (use .pes, .svg, .png, .jpg ou .bordado)".into()),
@@ -379,6 +385,7 @@ impl Server {
                 self.hoop = h;
             }
             self.guides = guides.unwrap_or_default();
+            self.trims = trims.unwrap_or_default();
         }
         let mut new = new;
         for it in &mut new {
@@ -520,7 +527,7 @@ impl Server {
 
     fn t_save(&mut self, a: &Value) -> R {
         let path = out_path(a, "bordado")?;
-        let p = Project { format: "bordado-1".into(), hoop: self.hoop, items: self.items.clone(), guias: self.guides.clone() };
+        let p = Project { format: "bordado-1".into(), hoop: self.hoop, items: self.items.clone(), guias: self.guides.clone(), cortes: self.trims };
         let data = serde_json::to_vec_pretty(&p).map_err(|e| e.to_string())?;
         std::fs::write(&path, data).map_err(|e| format!("não foi possível gravar {}: {e}", path.display()))?;
         Ok(vec![text_content(format!("Projeto salvo em {} (abre no OpenStitch para continuar editando).", path.display()))])
@@ -555,6 +562,11 @@ impl Server {
             "blocos_de_cor": st.colors,
             "trocas_de_linha": st.colors.saturating_sub(1),
             "cortes": st.jumps,
+            "cortes_de_linha": {
+                "quando": self.trims.quando.key(),
+                "descricao": self.trims.quando.label(),
+                "minimo_mm": round1(self.trims.minimo_mm),
+            },
             "tamanho_mm": if st.bbox.is_valid() { json!([round1(st.bbox.w()), round1(st.bbox.h())]) } else { json!([0, 0]) },
             "area_mm": if st.bbox.is_valid() { json!({"x_min": round1(st.bbox.min.x), "x_max": round1(st.bbox.max.x), "y_min": round1(st.bbox.min.y), "y_max": round1(st.bbox.max.y)}) } else { json!(null) },
             "bastidor_mm": [self.hoop.w, self.hoop.h],
@@ -1635,6 +1647,42 @@ impl Server {
             _ => Err("informe 'de' e 'ate' (pontos [x, y] em mm) ou 'objetos' (1 ou 2 números)".into()),
         }
     }
+
+    fn t_trims(&mut self, a: &Value) -> R {
+        let quando = match a.get("quando") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => Some(TrimWhen::from_key(s).ok_or_else(|| format!("'quando' inválido (\"{s}\"): use \"sempre\", \"entre_objetos\" ou \"nunca\""))?),
+            Some(_) => return Err("'quando' deve ser um texto: \"sempre\", \"entre_objetos\" ou \"nunca\"".into()),
+        };
+        let min_mm = match num(a, "minimo_mm")? {
+            Some(v) if !(TRIM_MIN_RANGE.0..=TRIM_MIN_RANGE.1).contains(&v) => {
+                return Err(format!("'minimo_mm' deve ficar entre {} e {} mm", TRIM_MIN_RANGE.0, TRIM_MIN_RANGE.1));
+            }
+            v => v,
+        };
+        let mut changed = false;
+        let mut next = self.trims;
+        if let Some(q) = quando {
+            next.quando = q;
+            changed = true;
+        }
+        if let Some(m) = min_mm {
+            next.minimo_mm = m;
+            changed = true;
+        }
+        if changed {
+            self.trims = next.clamped();
+        }
+        let runs = self.runs();
+        let st = stitch::stats(&runs);
+        let rule = if self.trims.quando == TrimWhen::Never {
+            format!("{} (\"{}\")", self.trims.quando.label(), self.trims.quando.key())
+        } else {
+            format!("{} (\"{}\"), salto mínimo {:.1} mm", self.trims.quando.label(), self.trims.quando.key(), self.trims.minimo_mm)
+        };
+        let prefix = if changed { "Cortes de linha atualizados" } else { "Cortes de linha" };
+        Ok(vec![text_content(format!("{prefix}: {rule}. Cortes no desenho atual: {}.", st.jumps))])
+    }
 }
 
 // ------------------------------------------------------------ sewing
@@ -2213,7 +2261,18 @@ pub fn tools() -> Vec<Value> {
             "Diz se o agente está ligado à janela aberta do OpenStitch (as mudanças aparecem ao vivo na tela da pessoa) ou trabalhando num desenho separado, sem janela.",
             schema(json!({}), &[]),
         ),
-        tool("estatisticas", "Pontos, cores na ordem, trocas de linha, cortes, tamanho, se cabe no bastidor e tempo estimado.", schema(json!({}), &[])),
+        tool("estatisticas", "Pontos, cores na ordem, trocas de linha, cortes (e a regra atual), tamanho, se cabe no bastidor e tempo estimado.", schema(json!({}), &[])),
+        tool(
+            "cortes_de_linha",
+            "Consulta ou muda a regra de cortes de linha do desenho (salva no projeto e usada ao exportar PES). Sem parâmetros, informa a regra atual e quantos cortes o desenho tem. Nos saltos sem corte, a máquina deixa a linha passar por cima do tecido para ser cortada à mão depois; cada corte automático toma tempo da máquina.",
+            schema(
+                json!({
+                    "quando": {"type": "string", "enum": ["sempre", "entre_objetos", "nunca"], "description": "\"sempre\": corta em todo salto acima do mínimo; \"entre_objetos\": corta só ao mudar de objeto; \"nunca\": não corta nos saltos."},
+                    "minimo_mm": {"type": "number", "description": "Comprimento mínimo do salto para cortar, em mm (2 a 50; padrão 2)."}
+                }),
+                &[],
+            ),
+        ),
         tool(
             "previa",
             "Imagem PNG do bordado com o visual de linha real (ou linhas finas). Pode ajustar espessura da linha, brilho e direção da luz, marcar cortes (tesouras) e saltos (linhas vermelhas), e sobrepor uma imagem de fundo para comparação (sem alterar o desenho).",
@@ -2277,6 +2336,7 @@ Boas práticas de bordado
 - Direção: \"automatica\" faz os pontos seguirem a forma (ótimo para pétalas, folhas, faixas curvas, letras). \"manual\" com linhas_orientacao dá controle total (ex.: nervuras de folha: linhas atravessando a folha de borda a borda, inclinadas como as nervuras). Formas vizinhas com direções diferentes ficam mais bonitas e realçam o relevo.
 - Sobreposição: deixe peças vizinhas se sobreporem ~1 mm (a de cima cobre a de baixo) para não aparecer o tecido entre elas.
 - Cores e ordem: cada troca de cor custa tempo. Use poucas cores (até ~8-10); otimizar_ordem agrupa por cor (aceita 'cores' para escolher a sequência e mantém a ordem dentro de cada cor), e ordem_de_costura move um ou vários objetos juntos. Degradês: use 2-4 tons da cartela em peças sobrepostas (listar_linhas mostra os tons).
+- Cortes de linha: cortes_de_linha ajusta quando a máquina corta nos saltos (\"sempre\", \"entre_objetos\" ou \"nunca\") e o salto mínimo (2-50 mm).
 - Contorno: um contorno em ponto corrido ou cetim estreito (1-1,5 mm) numa cor escura define bem as formas.
 - Costura de base: deixe ligada em preenchimentos (estabiliza o tecido).
 - Texto: maiúsculas com pelo menos 5-6 mm de altura.
@@ -2669,5 +2729,57 @@ mod tests {
         assert!(srv.call("previa", &json!({"espessura_linha_mm": 2.0})).is_err());
         assert!(srv.call("previa", &json!({"imagem_fundo": {"caminho": pic_path.to_string_lossy(), "opacidade": 0.01}})).is_err());
         assert!(srv.call("previa", &json!({"imagem_fundo": {"opacidade": 0.5}})).is_err());
+    }
+
+    #[test]
+    fn trims_by_agent() {
+        let mut srv = Server::default();
+        assert!(tools().iter().any(|t| t["name"] == "cortes_de_linha"));
+        // object 1 has two pieces 10 mm apart; object 2 (same colour) starts 25 mm away
+        srv.items.push(Item::stitches("A", vec![Run::new(5, vec![vec![p(-30.0, 0.0), p(-25.0, 0.0)], vec![p(-15.0, 0.0), p(-10.0, 0.0)]])]));
+        srv.items.push(Item::stitches("B", vec![Run::new(5, vec![vec![p(15.0, 0.0), p(20.0, 0.0)]])]));
+
+        // query with no params reports default rule and cut count
+        let msg = ok(&mut srv, 1, "cortes_de_linha", json!({}));
+        assert!(msg.contains("sempre") && msg.contains("2.0 mm") && msg.contains("Cortes no desenho atual: 2"), "{msg}");
+        let st = ok(&mut srv, 2, "estatisticas", json!({}));
+        assert!(st.contains("\"cortes\": 2") && st.contains("\"quando\": \"sempre\""), "{st}");
+
+        // between objects: only the 25 mm jump between A and B is cut
+        let msg = ok(&mut srv, 3, "cortes_de_linha", json!({"quando": "entre_objetos"}));
+        assert!(msg.contains("entre_objetos") && msg.contains("Cortes no desenho atual: 1"), "{msg}");
+
+        // minimum jump length: 15 mm skips the 10 mm jump, keeps the 25 mm jump
+        let msg = ok(&mut srv, 4, "cortes_de_linha", json!({"quando": "sempre", "minimo_mm": 15}));
+        assert!(msg.contains("15.0 mm") && msg.contains("Cortes no desenho atual: 1"), "{msg}");
+
+        // never: 0 cuts
+        let msg = ok(&mut srv, 5, "cortes_de_linha", json!({"quando": "nunca"}));
+        assert!(msg.contains("nunca") && msg.contains("Cortes no desenho atual: 0"), "{msg}");
+        let st = ok(&mut srv, 6, "estatisticas", json!({}));
+        assert!(st.contains("\"cortes\": 0") && st.contains("\"quando\": \"nunca\""), "{st}");
+
+        // invalid params fail cleanly without changing current trims
+        let before = srv.trims;
+        assert!(srv.call("cortes_de_linha", &json!({"quando": "as_vezes"})).is_err());
+        assert!(srv.call("cortes_de_linha", &json!({"quando": 1})).is_err());
+        assert!(srv.call("cortes_de_linha", &json!({"minimo_mm": 1.0})).is_err());
+        assert!(srv.call("cortes_de_linha", &json!({"minimo_mm": 60.0})).is_err());
+        assert_eq!(srv.trims, before);
+
+        // saved and opened again with the project, reset by novo_desenho
+        ok(&mut srv, 7, "cortes_de_linha", json!({"quando": "entre_objetos", "minimo_mm": 12.5}));
+        let f = tmp("cortes.bordado");
+        let _ = std::fs::remove_file(&f);
+        ok(&mut srv, 8, "salvar_projeto", json!({"caminho": f.to_string_lossy()}));
+        let mut other = Server::default();
+        ok(&mut other, 9, "abrir", json!({"caminho": f.to_string_lossy()}));
+        assert_eq!(other.trims, Trims { quando: TrimWhen::BetweenObjects, minimo_mm: 12.5 });
+        ok(&mut other, 10, "novo_desenho", json!({}));
+        assert_eq!(other.trims, Trims::default());
+
+        // old project JSON without `cortes` opens with the default
+        let old: Project = serde_json::from_str(r#"{"format": "bordado-1", "hoop": {"w": 100, "h": 100}, "items": []}"#).unwrap();
+        assert_eq!(old.cortes, Trims::default());
     }
 }

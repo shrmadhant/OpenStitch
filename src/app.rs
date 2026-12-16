@@ -3,13 +3,15 @@
 use crate::doc::*;
 use crate::filedlg::{FileDialog, Purpose};
 use crate::geom::*;
+use crate::keys::{self, Action, Combo, Keymap};
 use crate::stitch::{self, Cache, Cmd};
 use crate::prims::{self, ArcKind, Param, Prim};
 use crate::measure::{self, Units};
-use crate::{ops, pes, render, shapelib, svgimp, text, threads, trace};
+use crate::{autosave, ops, pes, render, shapelib, svgimp, text, threads, trace};
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Tool {
@@ -92,6 +94,238 @@ fn lasso_hits(items: &[Item], loop_pts: &[P]) -> Vec<usize> {
 /// the number of rows whose vertical centre is above y.
 fn drop_slot(centers: &[f32], y: f32) -> usize {
     centers.iter().filter(|&&c| c < y).count()
+}
+
+/// Maximum number of buttons in the quick access bar.
+const MAX_QUICK_BAR: usize = 14;
+/// Icon of the menu at the end of each side panel's first row.
+const PANEL_MENU: &str = "☰";
+/// Maximum number of recent files saved in settings.
+const MAX_RECENT: usize = 10;
+/// Maximum number of recent files shown in the start window.
+const MAX_WELCOME_RECENT: usize = 8;
+/// Width of an auto-hidden panel strip (points).
+const STRIP_W: f32 = 24.0;
+/// Delay before an auto-hidden panel closes after the pointer leaves (seconds).
+const AUTO_HIDE_DELAY: f64 = 0.4;
+
+/// Where a side panel sits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Dock {
+    Left,
+    Right,
+    Floating,
+}
+
+/// Saved layout of one side panel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct PanelState {
+    dock: Dock,
+    auto_hide: bool,
+    shown: bool,
+}
+
+/// Saved layout of both side panels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Panels {
+    order: PanelState,
+    side: PanelState,
+}
+
+impl Default for Panels {
+    fn default() -> Self {
+        Panels {
+            order: PanelState { dock: Dock::Left, auto_hide: false, shown: true },
+            side: PanelState { dock: Dock::Right, auto_hide: false, shown: true },
+        }
+    }
+}
+
+fn panel_from_json(v: &serde_json::Value, def: PanelState) -> PanelState {
+    let Some(o) = v.as_object() else { return def };
+    let Some(dock) = o.get("dock").and_then(|x| serde_json::from_value::<Dock>(x.clone()).ok()) else { return def };
+    let Some(auto_hide) = o.get("auto_hide").and_then(|x| x.as_bool()) else { return def };
+    let Some(shown) = o.get("shown").and_then(|x| x.as_bool()) else { return def };
+    PanelState { dock, auto_hide: auto_hide && dock != Dock::Floating, shown }
+}
+
+impl Panels {
+    fn to_json(self) -> serde_json::Value {
+        serde_json::json!({ "order": self.order, "side": self.side })
+    }
+
+    fn from_json(v: &serde_json::Value) -> Self {
+        let def = Panels::default();
+        let Some(o) = v.as_object() else { return def };
+        Panels {
+            order: o.get("order").map(|x| panel_from_json(x, def.order)).unwrap_or(def.order),
+            side: o.get("side").map(|x| panel_from_json(x, def.side)).unwrap_or(def.side),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WhichPanel {
+    Order,
+    Side,
+}
+
+impl WhichPanel {
+    fn title(self) -> &'static str {
+        match self {
+            WhichPanel::Order => "Ordem e formas",
+            WhichPanel::Side => "Cor, costura e texto",
+        }
+    }
+
+    fn panel_id(self) -> &'static str {
+        match self {
+            WhichPanel::Order => "order",
+            WhichPanel::Side => "side",
+        }
+    }
+
+    fn strip_id(self) -> &'static str {
+        match self {
+            WhichPanel::Order => "order_strip",
+            WhichPanel::Side => "side_strip",
+        }
+    }
+
+    fn overlay_id(self) -> &'static str {
+        match self {
+            WhichPanel::Order => "order_overlay",
+            WhichPanel::Side => "side_overlay",
+        }
+    }
+
+    fn float_id(self) -> &'static str {
+        match self {
+            WhichPanel::Order => "order_float",
+            WhichPanel::Side => "side_float",
+        }
+    }
+
+    fn default_width(self) -> f32 {
+        match self {
+            WhichPanel::Order => 184.0,
+            WhichPanel::Side => 280.0,
+        }
+    }
+}
+
+/// Unsaved runtime state for one side panel (auto-hide overlay and floating drag).
+struct PanelRuntime {
+    width: f32,
+    peek: bool,
+    left_at: Option<f64>,
+    strip_rect: Option<Rect>,
+    overlay_rect: Option<Rect>,
+    float_rect: Option<Rect>,
+    float_dragging: bool,
+    float_drop: Option<Dock>,
+}
+
+impl PanelRuntime {
+    fn new(default_width: f32) -> Self {
+        PanelRuntime {
+            width: default_width,
+            peek: false,
+            left_at: None,
+            strip_rect: None,
+            overlay_rect: None,
+            float_rect: None,
+            float_dragging: false,
+            float_drop: None,
+        }
+    }
+
+    fn reset_transient(&mut self) {
+        self.peek = false;
+        self.left_at = None;
+        self.strip_rect = None;
+        self.overlay_rect = None;
+        self.float_rect = None;
+        self.float_dragging = false;
+        self.float_drop = None;
+    }
+}
+
+/// Insert `path` at the front of `list`, keeping absolute paths, no duplicates, capped at `MAX_RECENT`.
+fn push_recent(list: &mut Vec<PathBuf>, path: PathBuf) {
+    let abs = if path.is_absolute() {
+        path
+    } else {
+        std::env::current_dir().map(|d| d.join(&path)).unwrap_or(path)
+    };
+    list.retain(|p| p != &abs);
+    list.insert(0, abs);
+    list.truncate(MAX_RECENT);
+}
+
+fn load_recent(s: &serde_json::Value) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let Some(arr) = s.get("recentes").and_then(|v| v.as_array()) else { return out };
+    for v in arr {
+        if let Some(p) = v.as_str() {
+            let pb = PathBuf::from(p);
+            if pb.is_absolute() && !out.contains(&pb) {
+                out.push(pb);
+                if out.len() >= MAX_RECENT {
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
+fn load_autosave_mins(s: &serde_json::Value) -> u32 {
+    match s.get("copia_minutos").and_then(|v| v.as_u64()) {
+        Some(0) => 0,
+        Some(n) => (n as u32).clamp(autosave::EVERY_RANGE.0, autosave::EVERY_RANGE.1),
+        None => autosave::EVERY_DEFAULT,
+    }
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// Folder path of `p`, replacing `$HOME` with `~`.
+fn short_folder(p: &Path) -> String {
+    let Some(par) = p.parent() else { return String::new() };
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        if let Ok(rel) = par.strip_prefix(&home) {
+            return if rel.as_os_str().is_empty() { "~".into() } else { format!("~/{}", rel.display()) };
+        }
+    }
+    par.display().to_string()
+}
+
+/// Combine key event modifiers with the frame's modifier state.
+fn merge_mods(mut a: egui::Modifiers, b: egui::Modifiers) -> egui::Modifiers {
+    a.alt |= b.alt;
+    a.ctrl |= b.ctrl;
+    a.shift |= b.shift;
+    a.mac_cmd |= b.mac_cmd;
+    a.command |= b.command;
+    a
+}
+
+/// Actions that should not repeat while their shortcut key is held.
+fn is_toggle_action(a: Action) -> bool {
+    matches!(
+        a,
+        Action::ToggleStitches
+            | Action::ToggleRealistic
+            | Action::ToggleGrid
+            | Action::ToggleJumps
+            | Action::ToggleCuts
+            | Action::Play
+            | Action::Measure
+    )
 }
 
 #[cfg(test)]
@@ -248,6 +482,305 @@ mod tests {
         assert_eq!(drop_slot(&cs, 80.0), 2);
         assert_eq!(drop_slot(&cs, 100.0), 2);
         assert_eq!(drop_slot(&cs, 140.0), 3);
+    }
+
+    #[test]
+    fn custom_shortcut_runs_and_old_does_not() {
+        let mut m = Mouse::new();
+        m.app.sel = vec![0];
+        let old = m.app.keymap.get(Action::Duplicate).expect("Duplicate should have a default shortcut");
+        let custom = Combo { command: true, shift: true, alt: false, key: egui::Key::D };
+        assert!((old.command, old.shift, old.alt, old.key) != (custom.command, custom.shift, custom.alt, custom.key));
+        assert!(m.app.keymap.set(Action::Duplicate, Some(custom)).is_ok());
+        let before = m.app.items.len();
+        let press = |m: &mut Mouse, c: &Combo| {
+            let mut modifiers = egui::Modifiers::NONE;
+            modifiers.alt = c.alt;
+            modifiers.ctrl = c.command;
+            modifiers.shift = c.shift;
+            modifiers.command = c.command;
+            m.step(vec![egui::Event::Key {
+                key: c.key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            }]);
+        };
+        press(&mut m, &old);
+        assert_eq!(m.app.items.len(), before);
+        press(&mut m, &Combo { command: true, shift: true, alt: false, key: egui::Key::D });
+        assert_eq!(m.app.items.len(), before + 1);
+    }
+
+    #[test]
+    fn changing_trims_changes_cuts() {
+        let mut m = Mouse::new();
+        let sew = Sewing { fill: FillKind::Tatami, fill_color: 5, line: LineKind::None, ..Sewing::default() };
+        let a = Item::shape("A", Shape::new(vec![rect_path(p(-30.0, -5.0), p(-20.0, 5.0))], sew.clone()));
+        let b = Item::shape("B", Shape::new(vec![rect_path(p(20.0, -5.0), p(30.0, 5.0))], sew));
+        m.app.items = vec![a, b];
+        m.app.trims = Trims { quando: TrimWhen::Always, minimo_mm: 2.0 };
+        m.app.changed();
+        m.app.rebuild();
+        let cuts_always = m.app.cuts.len();
+        m.app.trims = Trims { quando: TrimWhen::Never, minimo_mm: 2.0 };
+        m.app.changed();
+        m.app.rebuild();
+        let cuts_never = m.app.cuts.len();
+        assert!(cuts_always > 0);
+        assert_eq!(cuts_never, 0);
+    }
+
+    #[test]
+    fn run_action_undo_after_change() {
+        let mut m = Mouse::new();
+        let before: Vec<String> = m.names().into_iter().map(String::from).collect();
+        m.app.sel = vec![0];
+        m.app.run_action(Action::Duplicate);
+        assert_eq!(m.app.items.len(), before.len() + 1);
+        m.app.run_action(Action::Undo);
+        let after: Vec<String> = m.names().into_iter().map(String::from).collect();
+        assert_eq!(after, before);
+    }
+
+    #[test]
+    fn remove_quick_bar_button() {
+        let mut m = Mouse::new();
+        let n = m.app.quick_bar.len();
+        assert!(n > 0);
+        assert_eq!(m.app.quick_bar_rects.len(), n);
+        let first = m.app.quick_bar[0];
+        m.app.remove_quick_bar(0);
+        m.step(vec![]);
+        assert_eq!(m.app.quick_bar.len(), n - 1);
+        assert!(!m.app.quick_bar.contains(&first));
+        assert_eq!(m.app.quick_bar_rects.len(), n - 1);
+    }
+
+    #[test]
+    fn beginner_pane_does_not_change_sewing_when_drawn() {
+        let mut m = Mouse::new();
+        m.app.sel = vec![0];
+        m.app.side = Side::Sewing;
+        if let Body::Shape(sh) = &mut m.app.items[0].body {
+            sh.sew.line = LineKind::Running;
+            sh.sew.run_pitch = 3.7;
+            sh.sew.satin_width = 4.2;
+            sh.sew.fill_angle = 73.0;
+            sh.sew.fill_stitch_len = 5.1;
+            sh.sew.underlay = false;
+            sh.sew.pull_comp = 0.45;
+            sh.sew.dir_mode = DirMode::Fixed;
+            sh.sew.skip_under = true;
+        }
+        let before = shape_sew(&m.app.items, 0).unwrap();
+        let undo_before = m.app.undo.len();
+        m.app.simple_sewing = true;
+        m.step(vec![]);
+        m.step(vec![]);
+        let after = shape_sew(&m.app.items, 0).unwrap();
+        assert!(same_sew(&before, &after));
+        assert_eq!(m.app.undo.len(), undo_before);
+    }
+
+    #[test]
+    fn recent_list_no_duplicates_and_capped() {
+        let mut list = Vec::new();
+        for i in 0..12 {
+            push_recent(&mut list, PathBuf::from(format!("/tmp/desenho_{i}.bordado")));
+        }
+        assert_eq!(list.len(), MAX_RECENT);
+        assert_eq!(list[0], PathBuf::from("/tmp/desenho_11.bordado"));
+        assert_eq!(list[MAX_RECENT - 1], PathBuf::from("/tmp/desenho_2.bordado"));
+        // re-adding an existing path moves it to the front without duplicating
+        push_recent(&mut list, PathBuf::from("/tmp/desenho_5.bordado"));
+        assert_eq!(list.len(), MAX_RECENT);
+        assert_eq!(list[0], PathBuf::from("/tmp/desenho_5.bordado"));
+        assert_eq!(list.iter().filter(|p| **p == PathBuf::from("/tmp/desenho_5.bordado")).count(), 1);
+    }
+
+    #[test]
+    fn recover_copy_restores_doc_and_discards_old() {
+        let dir = std::env::temp_dir().join(format!("openstitch-app-recover-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let old_pid = if std::process::id() == 424242 { 424243 } else { 424242 };
+        let copy = autosave::Copy {
+            nome: "Flor".into(),
+            caminho: Some(PathBuf::from("/tmp/flor.bordado")),
+            salvo_em: 1_700_000_000,
+            projeto: Project {
+                format: "bordado-1".into(),
+                hoop: Hoop { w: 200.0, h: 300.0 },
+                items: vec![square(p(10.0, 20.0), 8.0)],
+                guias: RulerGuides { x: vec![-15.0, 15.0], y: vec![25.0] },
+                cortes: Trims { quando: TrimWhen::BetweenObjects, minimo_mm: 7.5 },
+            },
+        };
+        let old_path = autosave::write(&dir, old_pid, &copy).unwrap();
+        let found = autosave::left_behind(&dir, std::process::id(), |_| false);
+        assert_eq!(found.len(), 1);
+
+        let mut m = Mouse::new();
+        m.app.recover_from(&dir, found[0].clone()).unwrap();
+        assert_eq!(m.app.items.len(), 1);
+        assert_eq!(m.app.items[0].name, "q");
+        assert_eq!(m.app.hoop, Hoop { w: 200.0, h: 300.0 });
+        assert_eq!(m.app.guides, RulerGuides { x: vec![-15.0, 15.0], y: vec![25.0] });
+        assert_eq!(m.app.trims, Trims { quando: TrimWhen::BetweenObjects, minimo_mm: 7.5 });
+        assert_eq!(m.app.doc_name, "Flor");
+        assert_eq!(m.app.project_path, Some(PathBuf::from("/tmp/flor.bordado")));
+        assert_ne!(m.app.edits, m.app.edits_saved);
+        assert_eq!(m.app.edits, m.app.edits_copied);
+        assert!(!old_path.exists());
+        assert!(dir.join(format!("{}.json", std::process::id())).exists());
+
+        m.app.remove_recovery_in(&dir);
+        assert!(!dir.join(format!("{}.json", std::process::id())).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recovering_keeps_unsaved_work_undoable() {
+        let dir = std::env::temp_dir().join(format!("openstitch-app-recover-undo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut m = Mouse::new();
+        m.app.sel = vec![0];
+        m.app.run_action(Action::Duplicate);
+        let n = m.app.items.len();
+        let mut copy = m.app.recovery_copy();
+        copy.projeto.items = vec![square(p(0.0, 0.0), 8.0)];
+        let path = autosave::write(&dir, 424242, &copy).unwrap();
+        m.app.recover_from(&dir, autosave::Found { path, copy }).unwrap();
+        assert_eq!(m.app.items.len(), 1);
+        m.app.run_action(Action::Undo);
+        assert_eq!(m.app.items.len(), n);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn file_from_start_window_replaces_sample() {
+        let dir = std::env::temp_dir().join(format!("openstitch-app-start-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        // a file that cannot be opened keeps the sample
+        let mut m = Mouse::new();
+        m.app.edits = 0;
+        let names: Vec<String> = m.names().into_iter().map(String::from).collect();
+        m.app.open_from_start(dir.join("falta.pes"));
+        assert_eq!(m.names(), names);
+        // a picture starts from an empty page with the chosen hoop
+        let png = dir.join("figura.png");
+        image::RgbaImage::from_pixel(8, 8, image::Rgba([200, 20, 20, 255])).save(&png).unwrap();
+        m.app.welcome_hoop = Hoop { w: 100.0, h: 100.0 };
+        m.app.open_from_start(png.clone());
+        assert!(m.app.items.is_empty() && m.app.trace_dlg.is_some());
+        assert_eq!(m.app.hoop, Hoop { w: 100.0, h: 100.0 });
+        // with work in the window the file is added to it
+        let mut m = Mouse::new();
+        m.app.sel = vec![0];
+        m.app.run_action(Action::Duplicate);
+        let n = m.app.items.len();
+        m.app.open_from_start(png);
+        assert_eq!(m.app.items.len(), n);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn every_action_icon_has_a_glyph() {
+        let m = Mouse::new();
+        let missing: Vec<&str> = Action::ALL
+            .iter()
+            .map(|a| a.icon())
+            .chain([PANEL_MENU, "🕒", "🏠", "🗔", "🖼", "◀", "▶", "✕"])
+            .filter(|t| !m.ctx.fonts_mut(|f| f.has_glyphs(&FontId::proportional(12.5), t)))
+            .collect();
+        assert!(missing.is_empty(), "{missing:?}");
+    }
+
+    #[test]
+    fn panel_states_json_roundtrip_and_bad_values() {
+        let custom = Panels {
+            order: PanelState { dock: Dock::Right, auto_hide: true, shown: true },
+            side: PanelState { dock: Dock::Floating, auto_hide: false, shown: false },
+        };
+        let v = custom.to_json();
+        assert_eq!(Panels::from_json(&v), custom);
+
+        assert_eq!(Panels::from_json(&serde_json::json!(null)), Panels::default());
+        assert_eq!(Panels::from_json(&serde_json::json!("bad")), Panels::default());
+        assert_eq!(
+            Panels::from_json(&serde_json::json!({
+                "order": {"dock": "top", "auto_hide": true, "shown": true},
+                "side": 123
+            })),
+            Panels::default()
+        );
+        let fixed = Panels::from_json(&serde_json::json!({
+            "order": {"dock": "floating", "auto_hide": true, "shown": true}
+        }));
+        assert_eq!(fixed.order.dock, Dock::Floating);
+        assert!(!fixed.order.auto_hide);
+        assert_eq!(fixed.side, Panels::default().side);
+    }
+
+    #[test]
+    fn drag_rows_when_order_docked_right_and_floating() {
+        let mut m = Mouse::new();
+        assert_eq!(m.names(), ["Coração", "Anel", "Estrela"]);
+
+        // docked on the right
+        m.app.panels.order.dock = Dock::Right;
+        m.step(vec![]);
+        m.step(vec![]);
+        let rows = m.app.order_rects.clone();
+        assert_eq!(rows.len(), 3);
+        assert!(rows[0].min.x > 600.0);
+        let thumb = |r: &[Rect], i: usize| Pos2::new(r[i].min.x + 36.0, r[i].center().y);
+        m.drag(thumb(&rows, 0), rows[2].center_bottom(), true);
+        assert_eq!(m.names(), ["Anel", "Estrela", "Coração"]);
+
+        // floating window
+        m.app.panels.order.dock = Dock::Floating;
+        m.step(vec![]);
+        m.step(vec![]);
+        let rows = m.app.order_rects.clone();
+        assert_eq!(rows.len(), 3);
+        m.drag(thumb(&rows, 0), rows[2].center_bottom(), true);
+        assert_eq!(m.names(), ["Estrela", "Coração", "Anel"]);
+    }
+
+    #[test]
+    fn closed_panel_leaves_canvas_wider() {
+        let mut m = Mouse::new();
+        let w_both = m.app.canvas_rect.unwrap().width();
+        m.app.panels.order.shown = false;
+        m.step(vec![]);
+        m.step(vec![]);
+        let w_one = m.app.canvas_rect.unwrap().width();
+        assert!(w_one > w_both + 100.0);
+        m.app.panels.side.shown = false;
+        m.step(vec![]);
+        m.step(vec![]);
+        let w_none = m.app.canvas_rect.unwrap().width();
+        assert!(w_none > w_one + 100.0);
+    }
+
+    #[test]
+    fn edits_counter_changes_on_edit_not_on_frames() {
+        let mut m = Mouse::new();
+        let e0 = m.app.edits;
+        for _ in 0..5 {
+            m.step(vec![]);
+        }
+        assert_eq!(m.app.edits, e0);
+        m.app.sel = vec![0];
+        m.app.run_action(Action::Duplicate);
+        assert!(m.app.edits > e0);
+        let e1 = m.app.edits;
+        for _ in 0..3 {
+            m.step(vec![]);
+        }
+        assert_eq!(m.app.edits, e1);
     }
 }
 
@@ -586,6 +1119,58 @@ pub struct App {
     measure: Option<(P, P)>,
     /// the reference window: the whole design small, with the visible area
     overview: bool,
+    /// thread cut rule for this document
+    trims: Trims,
+    /// default thread cut rule for new designs (saved)
+    default_trims: Trims,
+    /// keyboard shortcuts (saved)
+    keymap: Keymap,
+    /// action waiting for a new shortcut key press in Configurações
+    key_wait: Option<Action>,
+    /// status or error line in the shortcuts settings section
+    key_msg: String,
+    key_msg_err: bool,
+    /// actions pinned to the quick access bar (saved)
+    quick_bar: Vec<Action>,
+    /// where the quick bar buttons were drawn, for tests
+    #[cfg(test)]
+    quick_bar_rects: Vec<Rect>,
+    /// simplified sewing panel for beginners (saved)
+    simple_sewing: bool,
+    /// one-shot flags to expand sections when opening Configurações
+    open_keys_sec: bool,
+    open_bar_sec: bool,
+    /// document edit counter, compared against last save and last recovery copy
+    edits: u64,
+    edits_copied: u64,
+    edits_saved: u64,
+    /// minutes between recovery copies (0 = off; saved)
+    autosave_mins: u32,
+    /// last non-zero interval remembered when toggling the checkbox
+    autosave_last_mins: u32,
+    autosave_at: Instant,
+    autosave_rx: Option<std::sync::mpsc::Receiver<Result<u64, String>>>,
+    autosave_err_shown: bool,
+    /// left-behind recovery copies found on start
+    recoveries: Vec<autosave::Found>,
+    /// recovery file awaiting a second click to discard
+    discard_confirm: Option<PathBuf>,
+    /// small recovery window (used when start window is off or a file was given on CLI)
+    recovery_open: bool,
+    /// start window ("Bem-vindo")
+    welcome_open: bool,
+    /// whether to show the start window on launch (saved)
+    show_welcome: bool,
+    /// hoop picked in the start window for a blank design
+    welcome_hoop: Hoop,
+    /// the file dialog was opened by the start window
+    from_start: bool,
+    /// recently opened/saved files (saved)
+    recent: Vec<PathBuf>,
+    /// saved layout of both side panels (saved)
+    panels: Panels,
+    order_rt: PanelRuntime,
+    side_rt: PanelRuntime,
 }
 
 /// The AI prompt panel: which agent, its command templates and the request.
@@ -758,6 +1343,9 @@ fn settings_file() -> Option<PathBuf> {
 }
 
 fn load_settings() -> serde_json::Value {
+    if cfg!(test) {
+        return serde_json::json!({});
+    }
     settings_file()
         .and_then(|f| std::fs::read(f).ok())
         .and_then(|d| serde_json::from_slice::<serde_json::Value>(&d).ok())
@@ -767,6 +1355,9 @@ fn load_settings() -> serde_json::Value {
 
 /// Change one saved setting, keeping the others.
 fn save_setting(key: &str, value: impl Into<serde_json::Value>) {
+    if cfg!(test) {
+        return;
+    }
     if let Some(f) = settings_file() {
         if let Some(dir) = f.parent() {
             let _ = std::fs::create_dir_all(dir);
@@ -775,6 +1366,14 @@ fn save_setting(key: &str, value: impl Into<serde_json::Value>) {
         v[key] = value.into();
         let _ = std::fs::write(f, serde_json::to_string_pretty(&v).unwrap_or_default());
     }
+}
+
+/// The saved thread cut choice for new designs.
+fn load_trims(s: &serde_json::Value) -> Trims {
+    s.get("cortes_de_linha")
+        .and_then(|v| serde_json::from_value::<Trims>(v.clone()).ok())
+        .unwrap_or_default()
+        .clamped()
 }
 
 /// The saved hoop for new designs (130 × 180 mm unless changed).
@@ -848,6 +1447,26 @@ impl App {
         let settings = load_settings();
         let agent_on = screenshot.is_none() && settings.get("agente").and_then(|v| v.as_bool()).unwrap_or(false);
         let default_hoop = load_hoop(&settings);
+        let default_trims = load_trims(&settings);
+        let keymap = settings.get("atalhos").map(Keymap::from_json).unwrap_or_default();
+        let mut quick_bar = settings.get("barra_rapida").map(keys::bar_from_json).unwrap_or_else(keys::default_bar);
+        quick_bar.truncate(MAX_QUICK_BAR);
+        let simple_sewing = settings.get("modo_costura").and_then(|v| v.as_str()) == Some("iniciante");
+        let autosave_mins = load_autosave_mins(&settings);
+        let autosave_last_mins = if autosave_mins > 0 { autosave_mins } else { autosave::EVERY_DEFAULT };
+        let is_shot = screenshot.is_some();
+        let recoveries = if !cfg!(test) && !is_shot {
+            autosave::dir()
+                .map(|d| autosave::left_behind(&d, std::process::id(), autosave::alive))
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let show_welcome = settings.get("inicio").and_then(|v| v.as_bool()).unwrap_or(true);
+        let welcome_open = !cfg!(test) && !is_shot && show_welcome;
+        let recovery_open = !welcome_open && !recoveries.is_empty();
+        let recent = if is_shot { Vec::new() } else { load_recent(&settings) };
+        let panels = settings.get("paineis").map(Panels::from_json).unwrap_or_default();
         let mut app = App {
             ctx: cc.egui_ctx.clone(),
             items: sample_design(),
@@ -949,6 +1568,37 @@ impl App {
             calib_measured: 100.0,
             measure: None,
             overview: false,
+            trims: default_trims,
+            default_trims,
+            keymap,
+            key_wait: None,
+            key_msg: String::new(),
+            key_msg_err: false,
+            quick_bar,
+            #[cfg(test)]
+            quick_bar_rects: Vec::new(),
+            simple_sewing,
+            open_keys_sec: false,
+            open_bar_sec: false,
+            edits: 0,
+            edits_copied: 0,
+            edits_saved: 0,
+            autosave_mins,
+            autosave_last_mins,
+            autosave_at: Instant::now(),
+            autosave_rx: None,
+            autosave_err_shown: false,
+            recoveries,
+            discard_confirm: None,
+            recovery_open,
+            welcome_open,
+            show_welcome,
+            welcome_hoop: default_hoop,
+            from_start: false,
+            recent,
+            panels,
+            order_rt: PanelRuntime::new(WhichPanel::Order.default_width()),
+            side_rt: PanelRuntime::new(WhichPanel::Side.default_width()),
         };
         app.calib_measured = calib_bar_mm(app.units);
         if agent_on {
@@ -1004,6 +1654,21 @@ impl App {
             }
             if v.contains("imagem") {
                 app.tab = Tab::Image;
+            }
+            if v.contains("iniciante") {
+                app.simple_sewing = true;
+            }
+            if v.contains("atalhos") {
+                app.settings_open = true;
+                app.open_keys_sec = true;
+                app.open_bar_sec = true;
+            }
+            if v.contains("inicio") {
+                app.welcome_open = true;
+            }
+            if v.contains("paineis") {
+                app.panels.order = PanelState { dock: Dock::Floating, auto_hide: false, shown: true };
+                app.panels.side = PanelState { dock: Dock::Right, auto_hide: true, shown: true };
             }
             app.ai.check_programs();
         }
@@ -1072,10 +1737,14 @@ impl App {
         let before = sig(&self.items);
         let old_len = self.items.len();
         let old = self.items.clone();
+        let old_guides = self.guides.clone();
+        let old_trims = self.trims;
         let mut srv = crate::mcp::Server::with_doc(std::mem::take(&mut self.items), self.hoop, self.doc_name.clone());
         srv.guides = self.guides.clone();
+        srv.trims = self.trims;
         let res = srv.call_result(name, args);
         self.guides = std::mem::take(&mut srv.guides);
+        self.trims = srv.trims.clamped();
         let (items, hoop, doc_name) = srv.into_doc();
         if sig(&items) != before || hoop != self.hoop || doc_name != self.doc_name {
             self.items = old;
@@ -1093,6 +1762,9 @@ impl App {
             self.changed();
         } else {
             self.items = items;
+            if self.trims != old_trims || self.guides != old_guides {
+                self.changed();
+            }
         }
         res
     }
@@ -1123,6 +1795,177 @@ impl App {
 
     fn changed(&mut self) {
         self.dirty = true;
+        self.edits += 1;
+    }
+
+    fn project(&self) -> Project {
+        Project {
+            format: "bordado-1".into(),
+            hoop: self.hoop,
+            items: self.items.clone(),
+            guias: self.guides.clone(),
+            cortes: self.trims,
+        }
+    }
+
+    fn recovery_copy(&self) -> autosave::Copy {
+        autosave::Copy {
+            nome: self.doc_name.clone(),
+            caminho: self.project_path.clone(),
+            salvo_em: unix_now(),
+            projeto: self.project(),
+        }
+    }
+
+    fn remove_recovery_in(&mut self, dir: &Path) {
+        if let Some(rx) = self.autosave_rx.take() {
+            let _ = rx.recv_timeout(Duration::from_millis(500));
+        }
+        autosave::remove(dir, std::process::id());
+    }
+
+    fn remove_recovery(&mut self) {
+        if cfg!(test) || self.shot.is_some() {
+            return;
+        }
+        if let Some(dir) = autosave::dir() {
+            self.remove_recovery_in(&dir);
+        }
+    }
+
+    /// Put a recovered copy in the window, mark it unsaved, write a fresh copy for
+    /// this run, and only after that succeeds discard the old file.
+    fn recover_from(&mut self, dir: &Path, found: autosave::Found) -> Result<(), String> {
+        let copy = found.copy.clone();
+        // unsaved work in the window stays one Ctrl+Z away
+        if self.edits != self.edits_saved {
+            self.checkpoint();
+        } else {
+            self.undo.clear();
+            self.redo.clear();
+        }
+        self.items = copy.projeto.items;
+        for it in &mut self.items {
+            it.touch();
+        }
+        self.hoop = copy.projeto.hoop;
+        self.guides = copy.projeto.guias;
+        self.trims = copy.projeto.cortes.clamped();
+        self.doc_name = if copy.nome.is_empty() { "Sem título".into() } else { copy.nome };
+        self.project_path = copy.caminho;
+        self.sel.clear();
+        self.node_sel = None;
+        self.nodes_sel.clear();
+        self.guide_sel = None;
+        self.fit_pending = true;
+        self.dirty = true;
+        // mark as not saved so future edits/autosaves treat it as unsaved
+        self.edits_saved = 0;
+        self.edits = self.edits.saturating_add(1).max(1);
+        self.welcome_open = false;
+        self.recovery_open = false;
+
+        let fresh = autosave::write(dir, std::process::id(), &self.recovery_copy());
+        match fresh {
+            Ok(fresh_path) => {
+                self.edits_copied = self.edits;
+                self.autosave_at = Instant::now();
+                self.autosave_err_shown = false;
+                if found.path != fresh_path {
+                    autosave::discard(&found);
+                }
+                self.recoveries.retain(|f| f.path != found.path);
+                self.discard_confirm = None;
+                self.status = format!("Desenho recuperado: {}", self.doc_name);
+                Ok(())
+            }
+            Err(e) => {
+                self.status = format!("Desenho recuperado, mas sem cópia nova: {e}");
+                Err(e)
+            }
+        }
+    }
+
+    /// Periodic background recovery copy; never runs in tests or screenshot mode.
+    fn autosave_step(&mut self, ctx: &egui::Context) {
+        let mut done = None;
+        if let Some(rx) = &self.autosave_rx {
+            match rx.try_recv() {
+                Ok(res) => done = Some(res),
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.autosave_rx = None;
+                }
+            }
+        }
+        if let Some(res) = done {
+            self.autosave_rx = None;
+            match res {
+                Ok(edits) => {
+                    self.edits_copied = edits;
+                    self.autosave_err_shown = false;
+                }
+                Err(e) => {
+                    if !self.autosave_err_shown {
+                        self.status = format!("Cópia de recuperação: {e}");
+                        self.autosave_err_shown = true;
+                    }
+                }
+            }
+        }
+        if cfg!(test) || self.shot.is_some() || self.autosave_mins == 0 {
+            return;
+        }
+        if self.edits == self.edits_copied || self.edits == self.edits_saved {
+            self.autosave_at = Instant::now();
+            return;
+        }
+        if self.autosave_rx.is_some() {
+            return;
+        }
+        let every = Duration::from_secs(self.autosave_mins as u64 * 60);
+        let elapsed = self.autosave_at.elapsed();
+        if elapsed < every {
+            ctx.request_repaint_after(every - elapsed);
+            return;
+        }
+        let Some(dir) = autosave::dir() else { return };
+        let copy = self.recovery_copy();
+        let edits = self.edits;
+        let pid = std::process::id();
+        let wake = ctx.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.autosave_rx = Some(rx);
+        self.autosave_at = Instant::now();
+        std::thread::spawn(move || {
+            let res = autosave::write(&dir, pid, &copy).map(|_| edits);
+            let _ = tx.send(res);
+            wake.request_repaint();
+        });
+    }
+
+    fn save_recent(&self) {
+        // a screenshot run starts with an empty list: never write it over the real one
+        if self.shot.is_some() {
+            return;
+        }
+        let arr: Vec<String> = self.recent.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+        save_setting("recentes", serde_json::json!(arr));
+    }
+
+    fn add_recent(&mut self, path: &Path) {
+        push_recent(&mut self.recent, path.to_path_buf());
+        self.save_recent();
+    }
+
+    fn remove_recent(&mut self, path: &Path) {
+        self.recent.retain(|p| p != path);
+        self.save_recent();
+    }
+
+    fn clear_recent(&mut self) {
+        self.recent.clear();
+        self.save_recent();
     }
 
     fn undo(&mut self) {
@@ -1594,6 +2437,15 @@ impl App {
         if s.is_empty() {
             return;
         }
+        if how == 1 && s.iter().enumerate().all(|(k, &i)| i == k) {
+            return;
+        }
+        if how == 2 {
+            let off = self.items.len().saturating_sub(s.len());
+            if s.iter().enumerate().all(|(k, &i)| i == off + k) {
+                return;
+            }
+        }
         self.checkpoint();
         match how {
             0 | 3 => {
@@ -1693,18 +2545,22 @@ impl App {
         self.doc_name = "Sem título".into();
         self.project_path = None;
         self.guides = RulerGuides::default();
+        self.trims = self.default_trims;
         if self.hoop != self.default_hoop {
             self.hoop = self.default_hoop;
             self.fit_pending = true;
         }
         self.changed();
+        self.edits_saved = self.edits;
+        self.edits_copied = self.edits;
+        self.remove_recovery();
     }
 
     fn rebuild(&mut self) {
         if !self.dirty {
             return;
         }
-        self.runs = stitch::build_runs(&self.items, &mut self.cache);
+        self.runs = stitch::build_runs(&self.items, &mut self.cache, &self.trims);
         self.stream = stitch::to_stream(&self.runs);
         self.cuts = render::cut_points(&self.stream);
         if !self.sim_playing {
@@ -1746,10 +2602,43 @@ impl App {
     // ------------------------------------------------------------ files
 
     pub fn open_file(&mut self, path: PathBuf) {
+        self.welcome_open = false;
         self.items.clear();
         self.sel.clear();
         self.open_path(path);
         self.undo.clear();
+        self.edits_saved = self.edits;
+        self.edits_copied = self.edits;
+        if !self.recoveries.is_empty() {
+            self.recovery_open = true;
+        }
+    }
+
+    /// Open a file picked in the start window: it takes the place of the untouched
+    /// sample design instead of being added to it.
+    fn open_from_start(&mut self, path: PathBuf) {
+        if self.edits != 0 {
+            self.open_path(path);
+            return;
+        }
+        let (items, name, hoop) = (std::mem::take(&mut self.items), self.doc_name.clone(), self.hoop);
+        self.sel.clear();
+        self.doc_name = "Sem título".into();
+        self.hoop = self.welcome_hoop;
+        self.fit_pending = true;
+        self.open_path(path);
+        if self.items.is_empty() && self.trace_dlg.is_none() && self.project_path.is_none() {
+            // nothing was opened: keep the sample (the status line says why)
+            self.items = items;
+            self.doc_name = name;
+            self.hoop = hoop;
+            self.dirty = true;
+            return;
+        }
+        self.undo.clear();
+        self.dirty = true;
+        self.edits_saved = self.edits;
+        self.edits_copied = self.edits;
     }
 
     fn open_path(&mut self, path: PathBuf) {
@@ -1787,6 +2676,7 @@ impl App {
                         self.doc_name = name;
                     }
                     self.fit_pending = true;
+                    self.add_recent(&path);
                 }
                 Err(e) => self.status = format!("Erro no PES: {e}"),
             },
@@ -1794,6 +2684,7 @@ impl App {
                 Ok(items) => {
                     self.status = format!("SVG importado: {} formas", items.len());
                     self.add_items(items, true);
+                    self.add_recent(&path);
                 }
                 Err(e) => self.status = format!("Erro no SVG: {e}"),
             },
@@ -1805,6 +2696,7 @@ impl App {
                     let mut opts = trace::TraceOpts::default();
                     opts.width_mm = (self.hoop.w * 0.8).min(self.hoop.h * 0.8 / aspect.max(0.01)).round();
                     self.trace_dlg = Some(TraceDlg { img: rgba, tex, opts, name });
+                    self.add_recent(&path);
                 }
                 Err(e) => self.status = format!("Erro na imagem: {e}"),
             },
@@ -1817,11 +2709,16 @@ impl App {
                     }
                     self.hoop = p.hoop;
                     self.guides = p.guias;
+                    self.trims = p.cortes.clamped();
                     self.sel.clear();
                     self.doc_name = name;
                     self.project_path = Some(path.clone());
                     self.fit_pending = true;
                     self.changed();
+                    self.edits_saved = self.edits;
+                    self.edits_copied = self.edits;
+                    self.remove_recovery();
+                    self.add_recent(&path);
                     self.status = format!("Projeto aberto: {}", path.display());
                 }
                 Err(e) => self.status = format!("Erro no projeto: {e}"),
@@ -1860,7 +2757,7 @@ impl App {
         self.rebuild();
         let res = match purpose {
             Purpose::SaveProject => {
-                let p = Project { format: "bordado-1".into(), hoop: self.hoop, items: self.items.clone(), guias: self.guides.clone() };
+                let p = self.project();
                 serde_json::to_vec_pretty(&p).map_err(|e| e.to_string()).and_then(|d| std::fs::write(&path, d).map_err(|e| e.to_string()))
             }
             Purpose::ExportPes => std::fs::write(&path, pes::write_pes(&self.runs, &self.doc_name)).map_err(|e| e.to_string()),
@@ -1874,6 +2771,10 @@ impl App {
                     if let Some(s) = path.file_stem() {
                         self.doc_name = s.to_string_lossy().to_string();
                     }
+                    self.edits_saved = self.edits;
+                    self.edits_copied = self.edits;
+                    self.remove_recovery();
+                    self.add_recent(&path);
                 }
                 self.status = format!("Salvo: {}", path.display());
             }
@@ -2265,7 +3166,7 @@ impl App {
         self.checkpoint();
         for i in shapes {
             let parts = stitch::item_parts(&self.items[i]);
-            let runs = parts.into_iter().map(|(color, segs)| Run { color, segs }).collect();
+            let runs = parts.into_iter().map(|(color, segs)| Run::new(color, segs)).collect();
             let name = format!("{} (pontos)", self.items[i].name);
             let vis = self.items[i].visible;
             self.items[i] = Item::stitches(name, runs);
@@ -2752,20 +3653,6 @@ impl App {
         }
         out
     }
-
-    fn move_in_order(&mut self, up: bool) {
-        if self.sel.len() != 1 {
-            return;
-        }
-        let i = self.sel[0];
-        let j = if up { i.wrapping_sub(1) } else { i + 1 };
-        if j < self.items.len() {
-            self.checkpoint();
-            self.items.swap(i, j);
-            self.sel = vec![j];
-            self.changed();
-        }
-    }
 }
 
 pub fn sample_design() -> Vec<Item> {
@@ -2888,10 +3775,10 @@ impl eframe::App for App {
         self.ribbon(ui);
         self.status_bar(ui);
         self.simulator(ui);
-        self.sewing_order(ui);
-        self.side_pane(ui);
+        self.draw_docked_panels(ui);
         let bg = self.theme().page_bg;
         egui::CentralPanel::default().frame(egui::Frame::NONE.fill(bg)).show(ui, |ui| self.canvas(ui));
+        self.draw_floating_and_overlays(&ctx);
 
         self.dialogs(&ctx);
         self.arrange_window(&ctx);
@@ -2899,7 +3786,10 @@ impl eframe::App for App {
         self.calib_window(&ctx);
         self.overview_window(&ctx);
         self.ai_window(&ctx);
+        self.welcome_window(&ctx);
+        self.recovery_window(&ctx);
         self.ai_poll();
+        self.autosave_step(&ctx);
         self.rebuild();
 
         if self.sim_playing {
@@ -2917,6 +3807,10 @@ impl eframe::App for App {
         }
 
         self.screenshot_step(&ctx);
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.remove_recovery();
     }
 }
 
@@ -3283,6 +4177,7 @@ impl App {
         let mut open = true;
         let mut dark = self.dark;
         let mut allow = self.agent.is_some();
+        let u = self.units;
         egui::Window::new("Configurações").open(&mut open).default_size([620.0, 520.0]).resizable(true).collapsible(false).show(ctx, |ui| {
             egui::ScrollArea::vertical().auto_shrink([false, true]).show(ui, |ui| {
                 ui.heading("Aparência");
@@ -3303,6 +4198,216 @@ impl App {
                     });
                 });
                 ui.label(RichText::new("Vale para Arquivo → Novo e para quando o programa abrir.").small().weak());
+                if ui.checkbox(&mut self.show_welcome, "Mostrar a tela de início ao abrir").changed() {
+                    save_setting("inicio", self.show_welcome);
+                }
+                ui.add_space(8.0);
+
+                ui.heading("Cópia de segurança");
+                let mut auto_on = self.autosave_mins > 0;
+                let mut auto_mins = if auto_on { self.autosave_mins } else { self.autosave_last_mins };
+                let mut auto_changed = false;
+                ui.horizontal(|ui| {
+                    if ui.checkbox(&mut auto_on, "Guardar uma cópia de recuperação").changed() {
+                        auto_changed = true;
+                    }
+                    ui.add_enabled_ui(auto_on, |ui| {
+                        ui.label("a cada");
+                        if ui.add(egui::DragValue::new(&mut auto_mins).range(autosave::EVERY_RANGE.0..=autosave::EVERY_RANGE.1)).changed() {
+                            auto_changed = true;
+                        }
+                        ui.label(if auto_mins == 1 { "minuto" } else { "minutos" });
+                    });
+                });
+                if auto_changed {
+                    auto_mins = auto_mins.clamp(autosave::EVERY_RANGE.0, autosave::EVERY_RANGE.1);
+                    self.autosave_last_mins = auto_mins;
+                    self.autosave_mins = if auto_on { auto_mins } else { 0 };
+                    self.autosave_err_shown = false;
+                    save_setting("copia_minutos", self.autosave_mins);
+                    if auto_on {
+                        self.autosave_at = Instant::now();
+                    } else {
+                        self.remove_recovery();
+                    }
+                }
+                ui.label(RichText::new("Se o programa fechar de repente, o desenho volta na próxima vez. O seu arquivo não é mexido.").small().weak());
+                ui.add_space(8.0);
+
+                ui.heading("Cortes de linha");
+                let mut trims = self.trims;
+                ui.horizontal(|ui| {
+                    ui.label("Cortar a linha:");
+                    egui::ComboBox::from_id_salt("trim_when").selected_text(trims.quando.label()).width(220.0).show_ui(ui, |ui| {
+                        for w in TrimWhen::ALL.iter().copied() {
+                            ui.selectable_value(&mut trims.quando, w, w.label());
+                        }
+                    });
+                });
+                ui.add_enabled_ui(trims.quando != TrimWhen::Never, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label("Salto mínimo para cortar");
+                        ui.add(len_drag(&mut trims.minimo_mm, u).range(TRIM_MIN_RANGE.0..=TRIM_MIN_RANGE.1).speed(0.1));
+                    });
+                });
+                ui.label(RichText::new("Vale para este desenho e para os próximos. Nos saltos sem corte a linha fica solta por cima do tecido, para cortar à mão. O PES leva esta escolha.").small().weak());
+                trims = trims.clamped();
+                if trims != self.trims {
+                    self.trims = trims;
+                    self.default_trims = trims;
+                    if let Ok(v) = serde_json::to_value(trims) {
+                        save_setting("cortes_de_linha", v);
+                    }
+                    self.changed();
+                }
+                ui.add_space(8.0);
+
+                let open_bar = std::mem::take(&mut self.open_bar_sec);
+                egui::CollapsingHeader::new(RichText::new("Barra de acesso rápido").strong())
+                    .default_open(false)
+                    .open(open_bar.then_some(true))
+                    .show(ui, |ui| {
+                        let mut bar_changed = false;
+                        let mut swap_left: Option<usize> = None;
+                        let mut swap_right: Option<usize> = None;
+                        let mut remove_at: Option<usize> = None;
+                        let len = self.quick_bar.len();
+                        if len == 0 {
+                            ui.label(RichText::new("Nenhum botão na barra.").small().weak());
+                        }
+                        for (i, &a) in self.quick_bar.iter().enumerate() {
+                            ui.horizontal(|ui| {
+                                ui.label(format!("{} {}", a.icon(), a.label()));
+                                if ui.add_enabled(i > 0, egui::Button::new("◀").small()).on_hover_text("Mover para a esquerda").clicked() {
+                                    swap_left = Some(i);
+                                }
+                                if ui.add_enabled(i + 1 < len, egui::Button::new("▶").small()).on_hover_text("Mover para a direita").clicked() {
+                                    swap_right = Some(i);
+                                }
+                                if ui.small_button("✕").on_hover_text("Tirar da barra").clicked() {
+                                    remove_at = Some(i);
+                                }
+                            });
+                        }
+                        if let Some(i) = swap_left {
+                            self.quick_bar.swap(i, i - 1);
+                            bar_changed = true;
+                        }
+                        if let Some(i) = swap_right {
+                            self.quick_bar.swap(i, i + 1);
+                            bar_changed = true;
+                        }
+                        if let Some(i) = remove_at {
+                            self.quick_bar.remove(i);
+                            bar_changed = true;
+                        }
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            let can_add = self.quick_bar.len() < MAX_QUICK_BAR;
+                            let mut to_add: Option<Action> = None;
+                            ui.add_enabled_ui(can_add, |ui| {
+                                egui::ComboBox::from_id_salt("quick_bar_add")
+                                    .selected_text("Adicionar…")
+                                    .width(220.0)
+                                    .show_ui(ui, |ui| {
+                                        for a in Action::ALL.iter().copied() {
+                                            if !self.quick_bar.contains(&a) && ui.selectable_label(false, format!("{} {}", a.icon(), a.label())).clicked() {
+                                                to_add = Some(a);
+                                            }
+                                        }
+                                    });
+                            });
+                            if let Some(a) = to_add {
+                                if self.quick_bar.len() < MAX_QUICK_BAR && !self.quick_bar.contains(&a) {
+                                    self.quick_bar.push(a);
+                                    bar_changed = true;
+                                }
+                            }
+                            if ui.button("Restaurar padrão").clicked() {
+                                self.quick_bar = keys::default_bar();
+                                self.quick_bar.truncate(MAX_QUICK_BAR);
+                                bar_changed = true;
+                            }
+                        });
+                        if self.quick_bar.len() >= MAX_QUICK_BAR {
+                            ui.label(RichText::new(format!("Limite de {MAX_QUICK_BAR} botões na barra.")).small().weak());
+                        }
+                        if bar_changed {
+                            save_setting("barra_rapida", keys::bar_to_json(&self.quick_bar));
+                        }
+                    });
+                ui.add_space(6.0);
+
+                let open_keys = std::mem::take(&mut self.open_keys_sec);
+                egui::CollapsingHeader::new(RichText::new("Atalhos de teclado").strong())
+                    .default_open(false)
+                    .open(open_keys.then_some(true))
+                    .show(ui, |ui| {
+                        if !self.key_msg.is_empty() {
+                            let col = if self.key_msg_err { Color32::from_rgb(220, 90, 70) } else { ui.visuals().weak_text_color() };
+                            ui.label(RichText::new(&self.key_msg).small().color(col));
+                        }
+                        egui::Grid::new("keymap_grid").num_columns(3).spacing([10.0, 4.0]).show(ui, |ui| {
+                            for act in Action::ALL.iter().copied() {
+                                ui.label(act.label());
+                                if act.fixed() {
+                                    let txt = self.keymap.get(act).map(|c| c.text().to_string()).unwrap_or_else(|| "—".into());
+                                    ui.label(RichText::new(format!("{txt} (fixo)")).weak());
+                                    ui.label("");
+                                } else {
+                                    let waiting = self.key_wait == Some(act);
+                                    let label = if waiting {
+                                        "Pressione as teclas…".to_string()
+                                    } else {
+                                        self.keymap.get(act).map(|c| c.text().to_string()).unwrap_or_else(|| "—".into())
+                                    };
+                                    let mut txt = RichText::new(label);
+                                    if waiting {
+                                        txt = txt.color(Color32::BLACK);
+                                    }
+                                    let mut btn = egui::Button::new(txt).min_size(egui::vec2(140.0, 0.0));
+                                    if waiting {
+                                        btn = btn.fill(Color32::from_rgb(255, 200, 110));
+                                    }
+                                    let resp = ui.add(btn).on_hover_text(if waiting { "Esc cancela" } else { "Clique e pressione o novo atalho" });
+                                    if resp.clicked() {
+                                        self.key_wait = if waiting { None } else { Some(act) };
+                                        self.key_msg.clear();
+                                        self.key_msg_err = false;
+                                    }
+                                    if ui
+                                        .add_enabled(self.keymap.get(act).is_some(), egui::Button::new("✕").small())
+                                        .on_hover_text("Remover atalho")
+                                        .clicked()
+                                    {
+                                        if self.key_wait == Some(act) {
+                                            self.key_wait = None;
+                                        }
+                                        match self.keymap.set(act, None) {
+                                            Ok(_) => {
+                                                self.key_msg.clear();
+                                                self.key_msg_err = false;
+                                                save_setting("atalhos", self.keymap.to_json());
+                                            }
+                                            Err(e) => {
+                                                self.key_msg = e;
+                                                self.key_msg_err = true;
+                                            }
+                                        }
+                                    }
+                                }
+                                ui.end_row();
+                            }
+                        });
+                        ui.add_space(4.0);
+                        if ui.button("Restaurar padrão").clicked() {
+                            self.keymap.reset();
+                            self.key_wait = None;
+                            self.key_msg.clear();
+                            self.key_msg_err = false;
+                            save_setting("atalhos", self.keymap.to_json());
+                        }
+                    });
                 ui.add_space(8.0);
 
                 ui.heading("Agente de IA");
@@ -3376,6 +4481,7 @@ impl App {
         }
         if !open {
             self.settings_open = false;
+            self.key_wait = None;
         }
     }
 
@@ -3418,81 +4524,252 @@ impl App {
         }
     }
 
+    /// Current shortcut text for an action, or empty when unassigned.
+    fn shortcut_text(&self, a: Action) -> String {
+        self.keymap.get(a).map(|c| c.text().to_string()).unwrap_or_default()
+    }
+
+    /// Tooltip with the current shortcut in parentheses when assigned.
+    fn tip_with_key(&self, text: &str, a: Action) -> String {
+        match self.keymap.get(a) {
+            Some(c) => format!("{text} ({})", c.text()),
+            None => text.to_string(),
+        }
+    }
+
+    fn remove_quick_bar(&mut self, idx: usize) {
+        if idx < self.quick_bar.len() {
+            self.quick_bar.remove(idx);
+            save_setting("barra_rapida", keys::bar_to_json(&self.quick_bar));
+        }
+    }
+
+    /// Run one named editor action (from a shortcut, menu or toolbar button).
+    fn run_action(&mut self, a: Action) {
+        match a {
+            Action::New => self.new_doc(),
+            Action::Open => self.files.show_for(Purpose::Import, ""),
+            Action::Save => {
+                let n = self.doc_name.clone();
+                self.files.show_for(Purpose::SaveProject, &n);
+            }
+            Action::ExportPes => {
+                let n = self.doc_name.clone();
+                self.files.show_for(Purpose::ExportPes, &n);
+            }
+            Action::Undo => self.undo(),
+            Action::Redo => self.redo(),
+            Action::Copy => self.copy(),
+            Action::Cut => {
+                self.copy();
+                self.delete_selected();
+            }
+            Action::Paste => self.paste(None),
+            Action::Duplicate => self.duplicate(),
+            Action::Group => self.group_selected(),
+            Action::Ungroup => self.ungroup_selected(),
+            Action::SelectAll => {
+                self.sel = self.pickable();
+                let locked = self.items.iter().filter(|i| i.locked).count();
+                if locked > 0 {
+                    self.status = format!("Tudo selecionado, menos {locked} objeto(s) travado(s)");
+                }
+            }
+            Action::Delete => {
+                if let (Tool::Guide, Some((i, k))) = (self.tool, self.guide_ok(self.guide_sel)) {
+                    self.delete_guide(i, k);
+                } else if self.tool == Tool::Guide {
+                    self.status = "Clique sobre uma linha de orientação para escolhê-la; depois Delete apaga só ela".into();
+                } else if self.tool == Tool::Nodes && self.nodes_sel.len() > 1 {
+                    self.delete_nodes();
+                } else if self.tool == Tool::Nodes && self.node_sel.is_some() {
+                    self.delete_node();
+                } else {
+                    self.delete_selected();
+                }
+            }
+            Action::SelectTool => self.tool = Tool::Select,
+            Action::NodesTool => self.tool = Tool::Nodes,
+            Action::PenLine => {
+                self.tool = Tool::Pen;
+                self.pen.clear();
+                self.status = "Linha/curva: clique para pontos retos, Enter termina".into();
+            }
+            Action::PenCurve => {
+                self.tool = Tool::Pen;
+                self.pen.clear();
+                self.status = "Linha/curva: clique e arraste para puxar a curva, Enter termina".into();
+            }
+            Action::Pencil => self.tool = Tool::Pencil,
+            Action::Knife => {
+                self.tool = Tool::Knife;
+                self.status = "Faca: arraste uma linha atravessando o objeto de um lado ao outro".into();
+            }
+            Action::Measure => {
+                self.tool = if self.tool == Tool::Measure { Tool::Select } else { Tool::Measure };
+                if self.tool == Tool::Measure {
+                    self.status = "Medir: arraste de um ponto a outro".into();
+                }
+            }
+            Action::ZoomIn => self.zoom = (self.zoom * 1.25).clamp(0.2, 120.0),
+            Action::ZoomOut => self.zoom = (self.zoom / 1.25).clamp(0.2, 120.0),
+            Action::ZoomFit => self.fit_pending = true,
+            Action::ZoomReal => self.zoom = self.base_zoom(),
+            Action::SewEarlier => self.order_move(1),
+            Action::SewLater => self.order_move(2),
+            Action::GroupColors => self.optimize_order(),
+            Action::ToggleStitches => {
+                self.show_stitches = !self.show_stitches;
+                self.status = if self.show_stitches { "Mostrar pontos ligado" } else { "Mostrar pontos desligado" }.into();
+            }
+            Action::ToggleRealistic => {
+                self.realistic = !self.realistic;
+                self.status = if self.realistic { "Visual realista ligado" } else { "Visual realista desligado" }.into();
+            }
+            Action::ToggleGrid => {
+                self.show_grid = !self.show_grid;
+                self.status = if self.show_grid { "Grade ligada" } else { "Grade desligada" }.into();
+            }
+            Action::ToggleJumps => {
+                self.show_jumps = !self.show_jumps;
+                self.status = if self.show_jumps { "Mostrar saltos ligado" } else { "Mostrar saltos desligado" }.into();
+            }
+            Action::ToggleCuts => {
+                self.show_cuts = !self.show_cuts;
+                self.status = if self.show_cuts { "Mostrar cortes ligado" } else { "Mostrar cortes desligado" }.into();
+            }
+            Action::Play => {
+                let n = self.stream.len();
+                self.sim_playing = !self.sim_playing;
+                if self.sim_playing && self.sim_pos >= n as f64 {
+                    self.sim_pos = 0.0;
+                }
+            }
+            Action::Center => {
+                if !self.sel.is_empty() {
+                    let c = self.sel_bbox().center();
+                    self.transform_selected(Affine::translate(-c.x, -c.y));
+                }
+            }
+            Action::MirrorH => {
+                if !self.sel.is_empty() {
+                    let c = self.sel_bbox().center();
+                    self.transform_selected(Affine::scale_about(c, -1.0, 1.0));
+                }
+            }
+            Action::MirrorV => {
+                if !self.sel.is_empty() {
+                    let c = self.sel_bbox().center();
+                    self.transform_selected(Affine::scale_about(c, 1.0, -1.0));
+                }
+            }
+            Action::Assistant => self.open_assistant(),
+            Action::Settings => {
+                self.settings_open = true;
+                self.ai.check_programs();
+            }
+        }
+    }
+
+    /// Capture the next key press while Configurações is waiting for a shortcut.
+    /// Returns true when waiting (so normal shortcuts do not fire).
+    fn capture_shortcut(&mut self, ctx: &egui::Context) -> bool {
+        let Some(act) = self.key_wait else { return false };
+        if !self.settings_open {
+            self.key_wait = None;
+            return false;
+        }
+        let mut got: Option<(egui::Key, egui::Modifiers)> = None;
+        ctx.input_mut(|i| {
+            for e in &i.events {
+                if let egui::Event::Key { key, pressed: true, repeat: false, modifiers, .. } = e {
+                    got = Some((*key, merge_mods(*modifiers, i.modifiers)));
+                    break;
+                }
+            }
+            if got.is_some() {
+                // consume the key press so nothing else acts on it
+                i.events.retain(|e| !matches!(e, egui::Event::Key { .. } | egui::Event::Text(_) | egui::Event::Copy | egui::Event::Cut | egui::Event::Paste(_)));
+            }
+        });
+        let Some((key, em)) = got else { return true };
+        if key == egui::Key::Escape && !em.command && !em.shift && !em.alt {
+            self.key_wait = None;
+            self.key_msg.clear();
+            self.key_msg_err = false;
+            return true;
+        }
+        let combo = Combo { command: em.command, shift: em.shift, alt: em.alt, key };
+        if let Err(e) = combo.usable() {
+            self.key_wait = None;
+            self.key_msg = e.to_string();
+            self.key_msg_err = true;
+            return true;
+        }
+        let combo_txt = combo.text();
+        match self.keymap.set(act, Some(combo)) {
+            Ok(prev) => {
+                self.key_wait = None;
+                self.key_msg_err = false;
+                self.key_msg = match prev {
+                    Some(old) if old != act => format!("O atalho {combo_txt} era de {} e passou para {}.", old.label(), act.label()),
+                    _ => String::new(),
+                };
+                save_setting("atalhos", self.keymap.to_json());
+            }
+            Err(e) => {
+                self.key_wait = None;
+                self.key_msg = e;
+                self.key_msg_err = true;
+            }
+        }
+        true
+    }
+
     fn shortcuts(&mut self, ctx: &egui::Context) {
+        if self.capture_shortcut(ctx) {
+            return;
+        }
         if ctx.egui_wants_keyboard_input() {
             return;
         }
-        let (m, keys, copy, cut, paste) = ctx.input(|i| {
-            let keys: Vec<egui::Key> = i
+        let (keys, copy, cut, paste) = ctx.input(|i| {
+            let keys: Vec<(egui::Key, egui::Modifiers, bool)> = i
                 .events
                 .iter()
                 .filter_map(|e| match e {
-                    egui::Event::Key { key, pressed: true, .. } => Some(*key),
+                    egui::Event::Key { key, pressed: true, repeat, modifiers, .. } => {
+                        Some((*key, merge_mods(*modifiers, i.modifiers), *repeat))
+                    }
                     _ => None,
                 })
                 .collect();
             let copy = i.events.iter().any(|e| matches!(e, egui::Event::Copy));
             let cut = i.events.iter().any(|e| matches!(e, egui::Event::Cut));
             let paste = i.events.iter().find_map(|e| if let egui::Event::Paste(t) = e { Some(t.clone()) } else { None });
-            (i.modifiers, keys, copy, cut, paste)
+            (keys, copy, cut, paste)
         });
         if copy {
-            self.copy();
+            self.run_action(Action::Copy);
         }
         if cut {
-            self.copy();
-            self.delete_selected();
+            self.run_action(Action::Cut);
         }
         let pasted = paste.is_some();
         if let Some(t) = paste {
             self.paste_text(&t);
         }
-        for k in keys {
+        for (k, m, repeat) in keys {
             use egui::Key::*;
             match k {
-                Delete | Backspace => {
-                    if let (Tool::Guide, Some((i, k))) = (self.tool, self.guide_ok(self.guide_sel)) {
-                        self.delete_guide(i, k);
-                    } else if self.tool == Tool::Guide {
-                        self.status = "Clique sobre uma linha de orientação para escolhê-la; depois Delete apaga só ela".into();
-                    } else if self.tool == Tool::Nodes && self.nodes_sel.len() > 1 {
-                        self.delete_nodes();
-                    } else if self.tool == Tool::Nodes && self.node_sel.is_some() {
-                        self.delete_node();
-                    } else {
-                        self.delete_selected();
-                    }
-                }
-                Z if m.command && m.shift => self.redo(),
-                Z if m.command => self.undo(),
-                Y if m.command => self.redo(),
-                C if m.command && !copy => self.copy(),
-                X if m.command && !cut => {
-                    self.copy();
-                    self.delete_selected();
-                }
-                V if m.command && !pasted => self.paste(None),
-                D if m.command => self.duplicate(),
-                G if m.command && m.shift => self.ungroup_selected(),
-                G if m.command => self.group_selected(),
-                A if m.command => {
-                    self.sel = self.pickable();
-                    let locked = self.items.iter().filter(|i| i.locked).count();
-                    if locked > 0 {
-                        self.status = format!("Tudo selecionado, menos {locked} objeto(s) travado(s)");
-                    }
-                }
-                S if m.command => {
-                    let n = self.doc_name.clone();
-                    self.files.show_for(Purpose::SaveProject, &n)
-                }
-                E if m.command => {
-                    let n = self.doc_name.clone();
-                    self.files.show_for(Purpose::ExportPes, &n)
-                }
-                O if m.command => self.files.show_for(Purpose::Import, ""),
+                Backspace if !m.command && !m.alt => self.run_action(Action::Delete),
+                Z if m.command && m.shift && !m.alt => self.run_action(Action::Redo),
                 Escape => {
-                    if self.order_drag.is_some() {
+                    if self.welcome_open {
+                        self.welcome_open = false;
+                    } else if self.recovery_open {
+                        self.recovery_open = false;
+                    } else if self.order_drag.is_some() {
                         self.order_drag = None;
                         self.status = "Movimento cancelado".into();
                     } else if !self.pen.is_empty() {
@@ -3542,7 +4819,18 @@ impl App {
                         self.transform_selected(Affine::translate(dx, dy));
                     }
                 }
-                _ => {}
+                _ => {
+                    let combo = Combo { command: m.command, shift: m.shift, alt: m.alt, key: k };
+                    if let Some(act) = self.keymap.find(&combo) {
+                        if (act == Action::Copy && copy) || (act == Action::Cut && cut) || (act == Action::Paste && pasted) {
+                            continue;
+                        }
+                        if repeat && is_toggle_action(act) {
+                            continue;
+                        }
+                        self.run_action(act);
+                    }
+                }
             }
         }
     }
@@ -3552,23 +4840,50 @@ impl App {
         egui::Panel::top("ribbon").frame(egui::Frame::NONE.fill(fill).inner_margin(4)).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.menu_button(RichText::new("☰ Arquivo").strong(), |ui| {
-                    if ui.button("🗋 Novo").clicked() {
-                        self.new_doc();
+                    if ui.add(egui::Button::new("🗋 Novo").shortcut_text(self.shortcut_text(Action::New))).clicked() {
+                        self.run_action(Action::New);
                         ui.close();
                     }
-                    if ui.button("📂 Abrir / importar…").clicked() {
-                        self.files.show_for(Purpose::Import, "");
+                    if ui.add(egui::Button::new("📂 Abrir / importar…").shortcut_text(self.shortcut_text(Action::Open))).clicked() {
+                        self.run_action(Action::Open);
                         ui.close();
                     }
-                    if ui.button("💾 Salvar projeto…").clicked() {
-                        let n = self.doc_name.clone();
-                        self.files.show_for(Purpose::SaveProject, &n);
+                    ui.menu_button("🕒 Abrir recente", |ui| {
+                        if self.recent.is_empty() {
+                            ui.label(RichText::new("Nenhum arquivo recente").weak());
+                        } else {
+                            let mut pick: Option<PathBuf> = None;
+                            for p in self.recent.clone() {
+                                let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.display().to_string());
+                                let exists = p.exists();
+                                let label = if exists { name } else { format!("{name} (não encontrado)") };
+                                if ui.add_enabled(exists, egui::Button::new(label)).on_hover_text(p.display().to_string()).clicked() {
+                                    pick = Some(p);
+                                    ui.close();
+                                }
+                            }
+                            ui.separator();
+                            if ui.button("Limpar lista").clicked() {
+                                self.clear_recent();
+                                ui.close();
+                            }
+                            if let Some(p) = pick {
+                                self.open_path(p);
+                            }
+                        }
+                    });
+                    if ui.button("🏠 Tela de início…").clicked() {
+                        self.welcome_hoop = self.default_hoop;
+                        self.welcome_open = true;
+                        ui.close();
+                    }
+                    if ui.add(egui::Button::new("💾 Salvar projeto…").shortcut_text(self.shortcut_text(Action::Save))).clicked() {
+                        self.run_action(Action::Save);
                         ui.close();
                     }
                     ui.separator();
-                    if ui.button("⮊ Exportar PES…").clicked() {
-                        let n = self.doc_name.clone();
-                        self.files.show_for(Purpose::ExportPes, &n);
+                    if ui.add(egui::Button::new("⮊ Exportar PES…").shortcut_text(self.shortcut_text(Action::ExportPes))).clicked() {
+                        self.run_action(Action::ExportPes);
                         ui.close();
                     }
                     if ui.button("⮊ Exportar PEC…").clicked() {
@@ -3580,19 +4895,22 @@ impl App {
                     let mut allow = self.agent.is_some();
                     if ui
                         .checkbox(&mut allow, "Permitir agente de IA")
-                        .on_hover_text("Um agente de IA ligado pelo MCP (por exemplo, o Claude Code) passa a trabalhar neste desenho, ao vivo. Só programas deste computador e deste usuário conseguem se conectar. Tudo o que ele fizer pode ser desfeito com Ctrl+Z.")
+                        .on_hover_text("Um agente de IA ligado pelo MCP passa a trabalhar neste desenho, ao vivo. Só programas deste computador e deste usuário conseguem se conectar. Tudo o que ele fizer pode ser desfeito.")
                         .changed()
                     {
                         self.set_agent(allow);
                     }
-                    if ui.button("💬 Assistente de IA…").on_hover_text("Escreva um pedido e escolha o agente (Claude Code, Codex…); ele trabalha neste desenho").clicked() {
-                        self.open_assistant();
+                    if ui
+                        .add(egui::Button::new("💬 Assistente de IA…").shortcut_text(self.shortcut_text(Action::Assistant)))
+                        .on_hover_text("Escreva um pedido e escolha o agente; ele trabalha neste desenho")
+                        .clicked()
+                    {
+                        self.run_action(Action::Assistant);
                         ui.close();
                     }
                     ui.separator();
-                    if ui.button("⚙ Configurações…").clicked() {
-                        self.settings_open = true;
-                        self.ai.check_programs();
+                    if ui.add(egui::Button::new("⚙ Configurações…").shortcut_text(self.shortcut_text(Action::Settings))).clicked() {
+                        self.run_action(Action::Settings);
                         ui.close();
                     }
                     ui.separator();
@@ -3602,21 +4920,41 @@ impl App {
                 });
                 ui.separator();
                 // quick access toolbar
-                if small(ui, "🗋").on_hover_text("Novo").clicked() {
-                    self.new_doc();
+                let mut run_act: Option<Action> = None;
+                let mut remove_idx: Option<usize> = None;
+                let mut open_bar_cfg = false;
+                #[cfg(test)]
+                self.quick_bar_rects.clear();
+                let bar = self.quick_bar.clone();
+                for (idx, a) in bar.into_iter().enumerate() {
+                    let tip = self.tip_with_key(a.label(), a);
+                    let resp = small(ui, a.icon()).on_hover_text(tip);
+                    #[cfg(test)]
+                    self.quick_bar_rects.push(resp.rect);
+                    if resp.clicked() {
+                        run_act = Some(a);
+                    }
+                    resp.context_menu(|ui| {
+                        if ui.button("Tirar da barra").clicked() {
+                            remove_idx = Some(idx);
+                            ui.close();
+                        }
+                        if ui.button("Personalizar…").clicked() {
+                            open_bar_cfg = true;
+                            ui.close();
+                        }
+                    });
                 }
-                if small(ui, "📂").on_hover_text("Abrir / importar").clicked() {
-                    self.files.show_for(Purpose::Import, "");
+                if let Some(a) = run_act {
+                    self.run_action(a);
                 }
-                if small(ui, "💾").on_hover_text("Salvar projeto").clicked() {
-                    let n = self.doc_name.clone();
-                    self.files.show_for(Purpose::SaveProject, &n);
+                if let Some(idx) = remove_idx {
+                    self.remove_quick_bar(idx);
                 }
-                if small(ui, "⟲").on_hover_text("Desfazer (Ctrl+Z)").clicked() {
-                    self.undo();
-                }
-                if small(ui, "⟳").on_hover_text("Refazer (Ctrl+Y)").clicked() {
-                    self.redo();
+                if open_bar_cfg {
+                    self.settings_open = true;
+                    self.open_bar_sec = true;
+                    self.ai.check_programs();
                 }
                 ui.separator();
                 for (t, label) in [(Tab::Home, "Início"), (Tab::Arrange, "Organizar"), (Tab::Image, "Imagem"), (Tab::View, "Exibir"), (Tab::Shape, "Forma")] {
@@ -3646,29 +4984,34 @@ impl App {
 
     fn tab_home(&mut self, ui: &mut egui::Ui) {
         group(ui, "Selecionar", |ui| {
-            if big(ui, "⬉", "Selecionar", self.tool == Tool::Select).clicked() {
-                self.tool = Tool::Select;
+            let tip = self.tip_with_key("Selecionar", Action::SelectTool);
+            if big(ui, "⬉", "Selecionar", self.tool == Tool::Select).on_hover_text(tip).clicked() {
+                self.run_action(Action::SelectTool);
             }
         });
         group(ui, "Área de transferência", |ui| {
             ui.vertical(|ui| {
-                if small(ui, "✂ Recortar").clicked() {
-                    self.copy();
-                    self.delete_selected();
+                let tip = self.tip_with_key("Recortar", Action::Cut);
+                if small(ui, "✂ Recortar").on_hover_text(tip).clicked() {
+                    self.run_action(Action::Cut);
                 }
-                if small(ui, "🗐 Copiar").clicked() {
-                    self.copy();
+                let tip = self.tip_with_key("Copiar", Action::Copy);
+                if small(ui, "🗐 Copiar").on_hover_text(tip).clicked() {
+                    self.run_action(Action::Copy);
                 }
-                if small(ui, "📋 Colar").clicked() {
-                    self.paste(None);
+                let tip = self.tip_with_key("Colar", Action::Paste);
+                if small(ui, "📋 Colar").on_hover_text(tip).clicked() {
+                    self.run_action(Action::Paste);
                 }
             });
             ui.vertical(|ui| {
-                if small(ui, "📑 Duplicar").on_hover_text("Ctrl+D").clicked() {
-                    self.duplicate();
+                let tip = self.tip_with_key("Duplicar", Action::Duplicate);
+                if small(ui, "📑 Duplicar").on_hover_text(tip).clicked() {
+                    self.run_action(Action::Duplicate);
                 }
-                if small(ui, "🗑 Excluir").clicked() {
-                    self.delete_selected();
+                let tip = self.tip_with_key("Excluir", Action::Delete);
+                if small(ui, "🗑 Excluir").on_hover_text(tip).clicked() {
+                    self.run_action(Action::Delete);
                 }
                 if small(ui, "🖌 Colar atributos").on_hover_text("Aplica a costura do objeto copiado aos selecionados").clicked() {
                     self.paste_attributes();
@@ -3679,6 +5022,7 @@ impl App {
             if big(ui, "A", "Texto", self.tool == Tool::Text).clicked() {
                 self.tool = Tool::Text;
                 self.side = Side::Text;
+                self.reveal_panel(WhichPanel::Side);
             }
             if big(ui, "▭", "Retângulo", self.tool == Tool::Rect).on_hover_text("Arraste para desenhar; com Shift sai um quadrado. Cantos arredondados: aba Forma").clicked() {
                 self.tool = Tool::Rect;
@@ -3689,12 +5033,14 @@ impl App {
             if big(ui, "◔", "Arco", self.tool == Tool::Arc).on_hover_text("Arco, leque ou corda: escolha o tipo e os ângulos na aba Forma, depois arraste. Shift: circular").clicked() {
                 self.tool = Tool::Arc;
             }
-            if big(ui, "✒", "Linha/curva", self.tool == Tool::Pen).clicked() {
+            let tip = self.tip_with_key("Linha/curva", Action::PenLine);
+            if big(ui, "✒", "Linha/curva", self.tool == Tool::Pen).on_hover_text(tip).clicked() {
                 self.tool = Tool::Pen;
                 self.pen.clear();
             }
-            if big(ui, "✏", "Lápis", self.tool == Tool::Pencil).on_hover_text("Desenhe à mão livre; o traço é suavizado ao soltar. Terminando perto do começo, fecha a forma").clicked() {
-                self.tool = Tool::Pencil;
+            let tip = self.tip_with_key("Desenhe à mão livre; o traço é suavizado ao soltar. Terminando perto do começo, fecha a forma", Action::Pencil);
+            if big(ui, "✏", "Lápis", self.tool == Tool::Pencil).on_hover_text(tip).clicked() {
+                self.run_action(Action::Pencil);
             }
             if big(ui, "↗", "Orientação", self.tool == Tool::Guide)
                 .on_hover_text("Orientação manual: arraste linhas atravessando o objeto; os pontos seguem cada linha e mudam suavemente entre elas. Botão direito sobre uma linha apaga.")
@@ -3703,19 +5049,18 @@ impl App {
                 self.tool = Tool::Guide;
                 self.side = Side::Sewing;
             }
-            if big(ui, "🔪", "Faca", self.tool == Tool::Knife)
-                .on_hover_text("Faca: arraste uma linha atravessando o objeto para cortá-lo em pedaços. Com objetos selecionados, corta só eles; sem seleção, corta tudo o que a linha atravessar. Shift: ângulos de 15 em 15°.")
-                .clicked()
-            {
-                self.tool = Tool::Knife;
-                self.status = "Faca: arraste uma linha atravessando o objeto de um lado ao outro".into();
+            let tip = self.tip_with_key("Faca: arraste uma linha atravessando o objeto para cortá-lo em pedaços. Com objetos selecionados, corta só eles; sem seleção, corta tudo o que a linha atravessar. Shift: ângulos de 15 em 15°.", Action::Knife);
+            if big(ui, "🔪", "Faca", self.tool == Tool::Knife).on_hover_text(tip).clicked() {
+                self.run_action(Action::Knife);
             }
             ui.vertical(|ui| {
-                if small(ui, "🔍+ Aproximar").clicked() {
-                    self.zoom *= 1.25;
+                let tip = self.tip_with_key("Aproximar", Action::ZoomIn);
+                if small(ui, "🔍+ Aproximar").on_hover_text(tip).clicked() {
+                    self.run_action(Action::ZoomIn);
                 }
-                if small(ui, "🔍− Afastar").clicked() {
-                    self.zoom /= 1.25;
+                let tip = self.tip_with_key("Afastar", Action::ZoomOut);
+                if small(ui, "🔍− Afastar").on_hover_text(tip).clicked() {
+                    self.run_action(Action::ZoomOut);
                 }
                 if small(ui, if self.tool == Tool::Pan { "✋ Mover vista ✔" } else { "✋ Mover vista" }).clicked() {
                     self.tool = Tool::Pan;
@@ -3723,12 +5068,21 @@ impl App {
             });
         });
         group(ui, "Importar", |ui| {
-            if big(ui, "⮈", "Importar", false).on_hover_text("PES, PEC, SVG, PNG, JPG").clicked() {
-                self.files.show_for(Purpose::Import, "");
+            let tip = self.tip_with_key("PES, PEC, SVG, PNG, JPG", Action::Open);
+            if big(ui, "⮈", "Importar", false).on_hover_text(tip).clicked() {
+                self.run_action(Action::Open);
             }
-            let on = self.left_tab == LeftTab::Shapes;
+            let on = self.left_tab == LeftTab::Shapes && self.panels.order.shown;
             if big(ui, "★", "Formas", on).on_hover_text("Biblioteca de formas prontas (estrelas, corações, setas, flores, animais…): clique ou arraste para a tela").clicked() {
-                self.left_tab = if on { LeftTab::Order } else { LeftTab::Shapes };
+                if !self.panels.order.shown {
+                    self.left_tab = LeftTab::Shapes;
+                    self.reveal_panel(WhichPanel::Order);
+                } else {
+                    self.left_tab = if self.left_tab == LeftTab::Shapes { LeftTab::Order } else { LeftTab::Shapes };
+                    if self.left_tab == LeftTab::Shapes {
+                        self.reveal_panel(WhichPanel::Order);
+                    }
+                }
             }
         });
         group(ui, "Editar", |ui| {
@@ -3737,25 +5091,27 @@ impl App {
                     let c = self.sel_bbox().center();
                     self.transform_selected(Affine::rotate_about(c, std::f64::consts::FRAC_PI_2));
                 }
-                if small(ui, "↔ Espelhar horizontal").clicked() {
-                    let c = self.sel_bbox().center();
-                    self.transform_selected(Affine::scale_about(c, -1.0, 1.0));
+                let tip = self.tip_with_key("Espelhar horizontal", Action::MirrorH);
+                if small(ui, "↔ Espelhar horizontal").on_hover_text(tip).clicked() {
+                    self.run_action(Action::MirrorH);
                 }
-                if small(ui, "↕ Espelhar vertical").clicked() {
-                    let c = self.sel_bbox().center();
-                    self.transform_selected(Affine::scale_about(c, 1.0, -1.0));
+                let tip = self.tip_with_key("Espelhar vertical", Action::MirrorV);
+                if small(ui, "↕ Espelhar vertical").on_hover_text(tip).clicked() {
+                    self.run_action(Action::MirrorV);
                 }
             });
             ui.vertical(|ui| {
-                if small(ui, "🎯 Centralizar").clicked() {
-                    let c = self.sel_bbox().center();
-                    self.transform_selected(Affine::translate(-c.x, -c.y));
+                let tip = self.tip_with_key("Centralizar", Action::Center);
+                if small(ui, "🎯 Centralizar").on_hover_text(tip).clicked() {
+                    self.run_action(Action::Center);
                 }
-                if small(ui, "🎨 Otimizar ordem").clicked() {
-                    self.optimize_order();
+                let tip = self.tip_with_key("Otimizar ordem", Action::GroupColors);
+                if small(ui, "🎨 Otimizar ordem").on_hover_text(tip).clicked() {
+                    self.run_action(Action::GroupColors);
                 }
-                if small(ui, "⛶ Ajustar à tela").clicked() {
-                    self.fit_pending = true;
+                let tip = self.tip_with_key("Ajustar à tela", Action::ZoomFit);
+                if small(ui, "⛶ Ajustar à tela").on_hover_text(tip).clicked() {
+                    self.run_action(Action::ZoomFit);
                 }
             });
         });
@@ -3767,18 +5123,20 @@ impl App {
                 if small(ui, "🔗 Combinar objetos").on_hover_text("Guarda os objetos selecionados num só, sem mudar o desenho de cada um (para fundir as áreas, use Organizar → Unir)").clicked() {
                     self.combine();
                 }
-                if small(ui, "🔪 Faca").on_hover_text("Arraste uma linha atravessando o objeto para cortá-lo em pedaços").clicked() {
-                    self.tool = Tool::Knife;
-                    self.status = "Faca: arraste uma linha atravessando o objeto de um lado ao outro".into();
+                let tip = self.tip_with_key("Arraste uma linha atravessando o objeto para cortá-lo em pedaços", Action::Knife);
+                if small(ui, "🔪 Faca").on_hover_text(tip).clicked() {
+                    self.run_action(Action::Knife);
                 }
                 ui.label(RichText::new("Tab: próximo objeto").small());
             });
             ui.vertical(|ui| {
-                if small(ui, "▣ Agrupar").on_hover_text("Ctrl+G").clicked() {
-                    self.group_selected();
+                let tip = self.tip_with_key("Agrupar", Action::Group);
+                if small(ui, "▣ Agrupar").on_hover_text(tip).clicked() {
+                    self.run_action(Action::Group);
                 }
-                if small(ui, "⬚ Desagrupar").on_hover_text("Ctrl+Shift+G (num bordado PES de várias cores, separa por cor)").clicked() {
-                    self.ungroup_selected();
+                let tip = self.tip_with_key("Num bordado PES de várias cores, separa por cor", Action::Ungroup);
+                if small(ui, "⬚ Desagrupar").on_hover_text(tip).clicked() {
+                    self.run_action(Action::Ungroup);
                 }
                 if small(ui, "🎨 Dividir por cor").on_hover_text("Separa um bordado em um objeto por cor").clicked() {
                     self.divide_by_color();
@@ -3789,9 +5147,9 @@ impl App {
             if big(ui, "⚙", "Bastidor", false).on_hover_text("Configurações do desenho").clicked() {
                 self.design_dlg = true;
             }
-            if big(ui, "⮊", "Salvar PES", false).clicked() {
-                let n = self.doc_name.clone();
-                self.files.show_for(Purpose::ExportPes, &n);
+            let tip = self.tip_with_key("Exportar PES", Action::ExportPes);
+            if big(ui, "⮊", "Salvar PES", false).on_hover_text(tip).clicked() {
+                self.run_action(Action::ExportPes);
             }
         });
     }
@@ -3860,8 +5218,10 @@ impl App {
         let u = self.units;
         group(ui, "Visualização", |ui| {
             ui.vertical(|ui| {
-                ui.checkbox(&mut self.show_stitches, "Mostrar pontos");
-                ui.checkbox(&mut self.realistic, "Visual realista");
+                let tip = self.tip_with_key("Mostrar pontos", Action::ToggleStitches);
+                ui.checkbox(&mut self.show_stitches, "Mostrar pontos").on_hover_text(tip);
+                let tip = self.tip_with_key("Visual realista", Action::ToggleRealistic);
+                ui.checkbox(&mut self.realistic, "Visual realista").on_hover_text(tip);
                 let mut dark = self.dark;
                 if ui.checkbox(&mut dark, "Tema escuro").changed() {
                     self.set_dark(dark);
@@ -3869,9 +5229,10 @@ impl App {
             });
             ui.vertical(|ui| {
                 ui.checkbox(&mut self.show_outlines, "Mostrar contornos");
-                ui.checkbox(&mut self.show_jumps, "Mostrar saltos").on_hover_text("Linhas vermelhas onde a agulha anda sem costurar");
-                ui.checkbox(&mut self.show_cuts, format!("Mostrar cortes ({})", self.cuts.len()))
-                    .on_hover_text("Tesoura onde a máquina corta a linha antes de ir para outra parte da mesma cor");
+                let tip = self.tip_with_key("Linhas vermelhas onde a agulha anda sem costurar", Action::ToggleJumps);
+                ui.checkbox(&mut self.show_jumps, "Mostrar saltos").on_hover_text(tip);
+                let tip = self.tip_with_key("Tesoura onde a máquina corta a linha antes de ir para outra parte da mesma cor", Action::ToggleCuts);
+                ui.checkbox(&mut self.show_cuts, format!("Mostrar cortes ({})", self.cuts.len())).on_hover_text(tip);
             });
         });
         group(ui, "Visual realista", |ui| {
@@ -3925,7 +5286,8 @@ impl App {
         });
         group(ui, "Grade", |ui| {
             ui.vertical(|ui| {
-                ui.checkbox(&mut self.show_grid, "Mostrar grade");
+                let tip = self.tip_with_key("Mostrar grade", Action::ToggleGrid);
+                ui.checkbox(&mut self.show_grid, "Mostrar grade").on_hover_text(tip);
                 ui.checkbox(&mut self.snap, "Ajustar à grade");
                 ui.horizontal(|ui| {
                     ui.checkbox(&mut self.grid_lines, "Em linhas").on_hover_text("Grade em linhas (uma mais forte a cada 5) em vez de pontos; o centro do bastidor fica marcado pelos eixos");
@@ -3940,19 +5302,15 @@ impl App {
                 let n = self.guides.x.len() + self.guides.y.len();
                 if ui.add_enabled(n > 0, egui::Button::new(format!("🗑 Apagar ({n})")).small()).clicked() {
                     self.guides = RulerGuides::default();
+                    self.edits += 1;
                     self.status = "Linhas-guia apagadas".into();
                 }
             });
         });
         group(ui, "Medidas", |ui| {
-            if big(ui, "📏", "Medir", self.tool == Tool::Measure)
-                .on_hover_text("Arraste entre dois pontos para ver a distância e o ângulo. As pontas encostam nos pontos dos contornos; Shift: ângulos de 15 em 15°; Esc apaga")
-                .clicked()
-            {
-                self.tool = if self.tool == Tool::Measure { Tool::Select } else { Tool::Measure };
-                if self.tool == Tool::Measure {
-                    self.status = "Medir: arraste de um ponto a outro".into();
-                }
+            let tip = self.tip_with_key("Arraste entre dois pontos para ver a distância e o ângulo. As pontas encostam nos pontos dos contornos; Shift: ângulos de 15 em 15°; Esc apaga", Action::Measure);
+            if big(ui, "📏", "Medir", self.tool == Tool::Measure).on_hover_text(tip).clicked() {
+                self.run_action(Action::Measure);
             }
             ui.vertical(|ui| {
                 let mut units = self.units;
@@ -3976,22 +5334,41 @@ impl App {
         group(ui, "Zoom", |ui| {
             ui.vertical(|ui| {
                 ui.horizontal(|ui| {
-                    if small(ui, "🔍+").clicked() {
-                        self.zoom *= 1.25;
+                    let tip = self.tip_with_key("Aproximar", Action::ZoomIn);
+                    if small(ui, "🔍+").on_hover_text(tip).clicked() {
+                        self.run_action(Action::ZoomIn);
                     }
-                    if small(ui, "🔍−").clicked() {
-                        self.zoom /= 1.25;
+                    let tip = self.tip_with_key("Afastar", Action::ZoomOut);
+                    if small(ui, "🔍−").on_hover_text(tip).clicked() {
+                        self.run_action(Action::ZoomOut);
                     }
-                    if small(ui, "1:1").on_hover_text("Tamanho real (exato depois de calibrar a tela em Medidas → Calibrar)").clicked() {
-                        self.zoom = self.base_zoom();
+                    let tip = self.tip_with_key("Tamanho real (exato depois de calibrar a tela em Medidas → Calibrar)", Action::ZoomReal);
+                    if small(ui, "1:1").on_hover_text(tip).clicked() {
+                        self.run_action(Action::ZoomReal);
                     }
                 });
                 ui.horizontal(|ui| {
-                    if small(ui, "⛶ Ajustar").clicked() {
-                        self.fit_pending = true;
+                    let tip = self.tip_with_key("Ajustar à tela", Action::ZoomFit);
+                    if small(ui, "⛶ Ajustar").on_hover_text(tip).clicked() {
+                        self.run_action(Action::ZoomFit);
                     }
                     if small(ui, if self.overview { "🗺 Referência ✔" } else { "🗺 Referência" }).on_hover_text("Janela de referência: o desenho inteiro pequeno, com a área visível; clique ou arraste nela para ir a outra parte").clicked() {
                         self.overview = !self.overview;
+                    }
+                });
+                ui.menu_button("🗔 Painéis", |ui| {
+                    let before = self.panels;
+                    ui.checkbox(&mut self.panels.order.shown, WhichPanel::Order.title());
+                    ui.checkbox(&mut self.panels.side.shown, WhichPanel::Side.title());
+                    ui.separator();
+                    if ui.button("Painéis no lugar").on_hover_text("Volta os dois painéis para os lados padrão").clicked() {
+                        self.panels = Panels::default();
+                        self.order_rt.reset_transient();
+                        self.side_rt.reset_transient();
+                        ui.close();
+                    }
+                    if self.panels != before {
+                        save_setting("paineis", self.panels.to_json());
                     }
                 });
             });
@@ -4010,8 +5387,11 @@ impl App {
         egui::ComboBox::from_id_salt("hoop").selected_text(cur).width(124.0).show_ui(ui, |ui| {
             for h in HOOPS {
                 if ui.selectable_label(self.hoop.w == h.1 && self.hoop.h == h.2, h.0).clicked() {
-                    self.hoop = Hoop { w: h.1, h: h.2 };
-                    self.fit_pending = true;
+                    if self.hoop.w != h.1 || self.hoop.h != h.2 {
+                        self.hoop = Hoop { w: h.1, h: h.2 };
+                        self.fit_pending = true;
+                        self.edits += 1;
+                    }
                 }
             }
         });
@@ -4082,11 +5462,13 @@ impl App {
     fn tab_shape(&mut self, ui: &mut egui::Ui) {
         let u = self.units;
         group(ui, "Selecionar", |ui| {
-            if big(ui, "⬉", "Selecionar", self.tool == Tool::Select).clicked() {
-                self.tool = Tool::Select;
+            let tip = self.tip_with_key("Selecionar", Action::SelectTool);
+            if big(ui, "⬉", "Selecionar", self.tool == Tool::Select).on_hover_text(tip).clicked() {
+                self.run_action(Action::SelectTool);
             }
-            if big(ui, "◆", "Editar pontos", self.tool == Tool::Nodes).clicked() {
-                self.tool = Tool::Nodes;
+            let tip = self.tip_with_key("Editar pontos", Action::NodesTool);
+            if big(ui, "◆", "Editar pontos", self.tool == Tool::Nodes).on_hover_text(tip).clicked() {
+                self.run_action(Action::NodesTool);
             }
         });
         group(ui, "Desenhar", |ui| {
@@ -4096,8 +5478,9 @@ impl App {
             if big(ui, "◔", "Arco", self.tool == Tool::Arc).on_hover_text("Arraste a caixa do arco; Shift deixa circular").clicked() {
                 self.tool = Tool::Arc;
             }
-            if big(ui, "✏", "Lápis", self.tool == Tool::Pencil).on_hover_text("Traço à mão livre, suavizado ao soltar").clicked() {
-                self.tool = Tool::Pencil;
+            let tip = self.tip_with_key("Traço à mão livre, suavizado ao soltar", Action::Pencil);
+            if big(ui, "✏", "Lápis", self.tool == Tool::Pencil).on_hover_text(tip).clicked() {
+                self.run_action(Action::Pencil);
             }
             ui.vertical(|ui| {
                 ui.horizontal(|ui| {
@@ -4256,11 +5639,9 @@ impl App {
                     self.sim_playing = false;
                 }
                 let play = if self.sim_playing { "⏸" } else { "▶" };
-                if ui.button(play).on_hover_text("Reproduzir a costura").clicked() {
-                    self.sim_playing = !self.sim_playing;
-                    if self.sim_playing && self.sim_pos >= n as f64 {
-                        self.sim_pos = 0.0;
-                    }
+                let tip = self.tip_with_key("Reproduzir a costura", Action::Play);
+                if ui.button(play).on_hover_text(tip).clicked() {
+                    self.run_action(Action::Play);
                 }
                 if ui.button("⏭").on_hover_text("Fim").clicked() {
                     self.sim_pos = f64::MAX;
@@ -4412,7 +5793,7 @@ impl App {
     fn library_drop(&mut self, ctx: &egui::Context, painter: &egui::Painter, rect: Rect) {
         let Some(i) = self.lib_drag else { return };
         let pos = ctx.pointer_latest_pos();
-        let over = pos.filter(|q| rect.contains(*q));
+        let over = pos.filter(|q| rect.contains(*q) && !self.panel_covers(*q));
         ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
         if let (Some(q), Some(e)) = (over, self.lib.as_ref().and_then(|l| l.entries.get(i))) {
             let at = self.s2w(rect, q);
@@ -4441,56 +5822,623 @@ impl App {
         }
     }
 
-    fn sewing_order(&mut self, ui: &mut egui::Ui) {
-        egui::Panel::left("order").resizable(true).default_size(184.0).show(ui, |ui| {
+    // ------------------------------------------------------------ start & recovery windows
+
+    fn recovery_rows(&mut self, ui: &mut egui::Ui) {
+        let now = unix_now();
+        let mut recover_idx: Option<usize> = None;
+        let mut discard_idx: Option<usize> = None;
+        let list = self.recoveries.clone();
+        for (idx, f) in list.iter().enumerate() {
+            let name = if f.copy.nome.is_empty() { "Sem título" } else { f.copy.nome.as_str() };
+            let ago = autosave::ago(now, f.copy.salvo_em);
+            let n = f.copy.projeto.items.len();
+            let objs = if n == 1 { "1 objeto".to_string() } else { format!("{n} objetos") };
+            let confirming = self.discard_confirm.as_ref() == Some(&f.path);
             ui.horizontal(|ui| {
-                ui.selectable_value(&mut self.left_tab, LeftTab::Order, RichText::new("Ordem de costura").strong()).on_hover_text("Os objetos na ordem em que são bordados");
-                ui.selectable_value(&mut self.left_tab, LeftTab::Shapes, RichText::new("Formas").strong()).on_hover_text("Biblioteca de formas prontas: clique ou arraste para a tela");
+                ui.vertical(|ui| {
+                    ui.label(RichText::new(name).strong());
+                    ui.label(RichText::new(format!("{ago} · {objs}")).small().weak());
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if confirming {
+                        if ui.button("Cancelar").clicked() {
+                            self.discard_confirm = None;
+                        }
+                        let btn = egui::Button::new(RichText::new("Descartar de vez?").color(Color32::WHITE))
+                            .fill(Color32::from_rgb(190, 50, 50));
+                        if ui.add(btn).clicked() {
+                            discard_idx = Some(idx);
+                        }
+                    } else {
+                        if ui.button("Descartar").clicked() {
+                            self.discard_confirm = Some(f.path.clone());
+                        }
+                        if ui.button("Recuperar").clicked() {
+                            recover_idx = Some(idx);
+                        }
+                    }
+                });
             });
-            if self.left_tab == LeftTab::Shapes {
-                self.order_drag = None;
-                self.shapes_panel(ui);
-                return;
+            if idx + 1 < list.len() {
+                ui.separator();
             }
-            ui.horizontal(|ui| {
-                if ui.small_button("⬆").on_hover_text("Costurar antes").clicked() {
-                    self.move_in_order(true);
+        }
+        if let Some(idx) = recover_idx {
+            if let Some(found) = self.recoveries.get(idx).cloned() {
+                if let Some(dir) = autosave::dir() {
+                    let _ = self.recover_from(&dir, found);
                 }
-                if ui.small_button("⬇").on_hover_text("Costurar depois").clicked() {
-                    self.move_in_order(false);
+            }
+        } else if let Some(idx) = discard_idx {
+            if idx < self.recoveries.len() {
+                let found = self.recoveries.remove(idx);
+                autosave::discard(&found);
+                self.discard_confirm = None;
+                if self.recoveries.is_empty() {
+                    self.recovery_open = false;
                 }
-                if ui.small_button("🎨").on_hover_text("Otimizar ordem (agrupar cores)").clicked() {
-                    self.optimize_order();
+            }
+        }
+    }
+
+    fn welcome_window(&mut self, ctx: &egui::Context) {
+        if !self.welcome_open {
+            return;
+        }
+        enum Act {
+            None,
+            Blank,
+            FromImage,
+            OpenFile,
+            Sample,
+            OpenRecent(PathBuf),
+            RemoveRecent(PathBuf),
+        }
+        let mut act = Act::None;
+        let mut open = true;
+        egui::Window::new("Bem-vindo")
+            .open(&mut open)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .collapsible(false)
+            .resizable(false)
+            .min_width(560.0)
+            .max_width(560.0)
+            .show(ctx, |ui| {
+                ui.set_width(544.0);
+                if !self.recoveries.is_empty() {
+                    egui::Frame::group(ui.style()).inner_margin(8).show(ui, |ui| {
+                        ui.label(RichText::new("Recuperar desenho").strong());
+                        ui.label(RichText::new("Encontramos cópias de recuperação de uma sessão anterior:").small().weak());
+                        ui.add_space(4.0);
+                        self.recovery_rows(ui);
+                    });
+                    ui.add_space(8.0);
                 }
-                if ui.small_button("🗑").on_hover_text("Excluir").clicked() {
-                    self.delete_selected();
+
+                ui.horizontal(|ui| {
+                    ui.label("Bastidor:");
+                    let cur = HOOPS
+                        .iter()
+                        .find(|h| h.1 == self.welcome_hoop.w && h.2 == self.welcome_hoop.h)
+                        .map(|h| h.0.to_string())
+                        .unwrap_or_else(|| format!("{} × {} mm", self.welcome_hoop.w, self.welcome_hoop.h));
+                    egui::ComboBox::from_id_salt("welcome_hoop").selected_text(cur).width(160.0).show_ui(ui, |ui| {
+                        for h in HOOPS {
+                            if ui.selectable_label(self.welcome_hoop.w == h.1 && self.welcome_hoop.h == h.2, h.0).clicked() {
+                                self.welcome_hoop = Hoop { w: h.1, h: h.2 };
+                            }
+                        }
+                    });
+                    ui.label(RichText::new("(para o desenho em branco)").small().weak());
+                });
+                ui.add_space(6.0);
+
+                egui::Grid::new("welcome_actions").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
+                    let sz = egui::vec2(266.0, 32.0);
+                    if ui.add(egui::Button::new("🗋 Desenho em branco").min_size(sz)).clicked() {
+                        act = Act::Blank;
+                    }
+                    if ui
+                        .add(egui::Button::new("🖼 Começar de uma imagem").min_size(sz))
+                        .on_hover_text("Escolha uma imagem PNG ou JPG para transformar em pontos de bordado")
+                        .clicked()
+                    {
+                        act = Act::FromImage;
+                    }
+                    ui.end_row();
+                    if ui.add(egui::Button::new("📂 Abrir arquivo…").min_size(sz)).clicked() {
+                        act = Act::OpenFile;
+                    }
+                    if ui.add(egui::Button::new("Ver o exemplo").min_size(sz)).clicked() {
+                        act = Act::Sample;
+                    }
+                    ui.end_row();
+                });
+                ui.add_space(2.0);
+                ui.label(RichText::new("Começar de uma imagem abre um arquivo PNG ou JPG para transformar a figura em pontos de bordado.").small().weak());
+
+                ui.add_space(8.0);
+                ui.separator();
+                ui.label(RichText::new("Abertos recentemente").strong());
+                ui.add_space(2.0);
+                if self.recent.is_empty() {
+                    ui.label(RichText::new("Nenhum arquivo recente.").small().weak());
+                } else {
+                    for p in self.recent.iter().take(MAX_WELCOME_RECENT).cloned() {
+                        let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.display().to_string());
+                        let folder = short_folder(&p);
+                        let exists = p.exists();
+                        ui.horizontal(|ui| {
+                            if exists {
+                                if ui
+                                    .add(egui::Button::new(RichText::new(&name).strong()).frame(false))
+                                    .on_hover_text(p.display().to_string())
+                                    .clicked()
+                                {
+                                    act = Act::OpenRecent(p.clone());
+                                }
+                                ui.label(RichText::new(&folder).small().weak());
+                            } else {
+                                ui.label(RichText::new(&name).weak());
+                                ui.label(RichText::new(format!("{folder} (não encontrado)")).small().weak());
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if ui.small_button("✕").on_hover_text("Tirar da lista").clicked() {
+                                        act = Act::RemoveRecent(p.clone());
+                                    }
+                                });
+                            }
+                        });
+                    }
+                }
+
+                ui.add_space(8.0);
+                ui.separator();
+                if ui.checkbox(&mut self.show_welcome, "Mostrar esta janela ao abrir").changed() {
+                    save_setting("inicio", self.show_welcome);
                 }
             });
-            ui.horizontal(|ui| {
-                if ui.selectable_value(&mut self.order_by_color, false, "Objetos").clicked() {
-                    self.order_drag = None;
+        if !open {
+            self.welcome_open = false;
+        }
+        match act {
+            Act::None => {}
+            Act::Blank => {
+                self.new_doc();
+                if self.hoop != self.welcome_hoop {
+                    self.hoop = self.welcome_hoop;
+                    self.fit_pending = true;
                 }
-                if ui.selectable_value(&mut self.order_by_color, true, "Por cor").clicked() {
-                    self.order_drag = None;
-                }
+                self.edits_saved = self.edits;
+                self.edits_copied = self.edits;
+                self.welcome_open = false;
+            }
+            Act::FromImage => {
+                self.welcome_open = false;
+                self.status = "Escolha uma imagem (PNG ou JPG) para transformar em pontos de bordado".into();
+                self.files.show_for(Purpose::Import, "");
+                self.from_start = true;
+            }
+            Act::OpenFile => {
+                self.welcome_open = false;
+                self.files.show_for(Purpose::Import, "");
+                self.from_start = true;
+            }
+            Act::Sample => {
+                self.welcome_open = false;
+            }
+            Act::OpenRecent(path) => {
+                self.welcome_open = false;
+                self.open_from_start(path);
+            }
+            Act::RemoveRecent(path) => {
+                self.remove_recent(&path);
+            }
+        }
+    }
+
+    fn recovery_window(&mut self, ctx: &egui::Context) {
+        if !self.recovery_open || self.recoveries.is_empty() {
+            self.recovery_open = false;
+            return;
+        }
+        let mut open = true;
+        egui::Window::new("Recuperar desenho")
+            .open(&mut open)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .collapsible(false)
+            .resizable(false)
+            .min_width(460.0)
+            .max_width(540.0)
+            .show(ctx, |ui| {
+                ui.set_width(460.0);
+                ui.label(RichText::new("Encontramos cópias de recuperação de uma sessão anterior:").small().weak());
+                ui.add_space(6.0);
+                self.recovery_rows(ui);
             });
+        if !open {
+            self.recovery_open = false;
+            self.discard_confirm = None;
+        }
+    }
+
+    // ------------------------------------------------------------ side panels (dock, float, auto-hide)
+
+    fn panel_state(&self, which: WhichPanel) -> PanelState {
+        match which {
+            WhichPanel::Order => self.panels.order,
+            WhichPanel::Side => self.panels.side,
+        }
+    }
+
+    fn set_panel_state(&mut self, which: WhichPanel, st: PanelState) {
+        let st = PanelState { auto_hide: st.auto_hide && st.dock != Dock::Floating, ..st };
+        let slot = match which {
+            WhichPanel::Order => &mut self.panels.order,
+            WhichPanel::Side => &mut self.panels.side,
+        };
+        if *slot != st {
+            *slot = st;
+            self.panel_rt_mut(which).reset_transient();
+            save_setting("paineis", self.panels.to_json());
+        }
+    }
+
+    fn panel_rt(&self, which: WhichPanel) -> &PanelRuntime {
+        match which {
+            WhichPanel::Order => &self.order_rt,
+            WhichPanel::Side => &self.side_rt,
+        }
+    }
+
+    fn panel_rt_mut(&mut self, which: WhichPanel) -> &mut PanelRuntime {
+        match which {
+            WhichPanel::Order => &mut self.order_rt,
+            WhichPanel::Side => &mut self.side_rt,
+        }
+    }
+
+    /// Ensure a panel is visible (and popped open if auto-hidden) when a tool switches to it.
+    fn reveal_panel(&mut self, which: WhichPanel) {
+        let mut st = self.panel_state(which);
+        if !st.shown {
+            st.shown = true;
+            self.set_panel_state(which, st);
+        }
+        if st.auto_hide && st.dock != Dock::Floating {
+            let rt = self.panel_rt_mut(which);
+            rt.peek = true;
+            rt.left_at = None;
+        }
+    }
+
+    /// Whether a screen point lies over a floating panel window or an auto-hide overlay.
+    fn panel_covers(&self, pos: Pos2) -> bool {
+        [&self.order_rt, &self.side_rt]
+            .into_iter()
+            .any(|rt| rt.overlay_rect.is_some_and(|r| r.contains(pos)) || rt.float_rect.is_some_and(|r| r.contains(pos)))
+    }
+
+    fn panel_contents(&mut self, which: WhichPanel, ui: &mut egui::Ui) {
+        match which {
+            WhichPanel::Order => self.order_contents(ui),
+            WhichPanel::Side => self.side_contents(ui),
+        }
+    }
+
+    fn panel_menu(&mut self, ui: &mut egui::Ui, which: WhichPanel) {
+        let cur = self.panel_state(which);
+        let mut next = cur;
+        ui.menu_button(PANEL_MENU, |ui| {
+            if ui.selectable_label(next.dock == Dock::Left, "Encaixar à esquerda").clicked() {
+                next.dock = Dock::Left;
+                ui.close();
+            }
+            if ui.selectable_label(next.dock == Dock::Right, "Encaixar à direita").clicked() {
+                next.dock = Dock::Right;
+                ui.close();
+            }
+            if ui.selectable_label(next.dock == Dock::Floating, "Soltar numa janela").clicked() {
+                next.dock = Dock::Floating;
+                next.auto_hide = false;
+                ui.close();
+            }
+            if next.dock != Dock::Floating {
+                ui.separator();
+                ui.checkbox(&mut next.auto_hide, "Esconder sozinho");
+            }
             ui.separator();
-            if self.order_drag.is_some() && ui.ctx().input(|x| x.key_pressed(egui::Key::Escape)) {
-                self.order_drag = None;
-                self.status = "Movimento cancelado".into();
-            }
-            if self.order_by_color {
-                if matches!(self.order_drag, Some(OrderDrag::Items)) {
-                    self.order_drag = None;
-                }
-                self.order_colors_list(ui);
-            } else {
-                if matches!(self.order_drag, Some(OrderDrag::Color(_))) {
-                    self.order_drag = None;
-                }
-                self.order_items_list(ui);
+            if ui.button("Fechar painel").clicked() {
+                next.shown = false;
+                ui.close();
             }
         });
+        if next != cur {
+            self.set_panel_state(which, next);
+        }
+    }
+
+    fn draw_docked_panels(&mut self, ui: &mut egui::Ui) {
+        self.draw_docked_panel(ui, WhichPanel::Order);
+        self.draw_docked_panel(ui, WhichPanel::Side);
+    }
+
+    fn draw_docked_panel(&mut self, ui: &mut egui::Ui, which: WhichPanel) {
+        let st = self.panel_state(which);
+        if !st.shown || st.dock == Dock::Floating {
+            self.panel_rt_mut(which).strip_rect = None;
+            return;
+        }
+        if !st.auto_hide {
+            self.panel_rt_mut(which).strip_rect = None;
+            self.panel_rt_mut(which).overlay_rect = None;
+            let panel = match st.dock {
+                Dock::Left => egui::Panel::left(which.panel_id()),
+                Dock::Right => egui::Panel::right(which.panel_id()),
+                Dock::Floating => return,
+            };
+            let resp = panel.resizable(true).default_size(which.default_width()).show(ui, |ui| {
+                self.panel_contents(which, ui);
+            });
+            self.panel_rt_mut(which).width = resp.response.rect.width().max(140.0);
+        } else {
+            let strip = match st.dock {
+                Dock::Left => egui::Panel::left(which.strip_id()),
+                Dock::Right => egui::Panel::right(which.strip_id()),
+                Dock::Floating => return,
+            };
+            let frame = egui::Frame::side_top_panel(ui.style()).inner_margin(0);
+            let resp = strip.resizable(false).exact_size(STRIP_W).frame(frame).show(ui, |ui| {
+                let (rect, resp) = ui.allocate_exact_size(ui.available_size(), Sense::click());
+                let hot = resp.hovered() || self.panel_rt(which).peek;
+                if hot {
+                    ui.painter().rect_filled(rect, 0.0, ui.visuals().widgets.hovered.bg_fill);
+                }
+                let color = if hot { ui.visuals().strong_text_color() } else { ui.visuals().text_color() };
+                let galley = ui.painter().layout_no_wrap(which.title().to_string(), FontId::proportional(12.5), color);
+                let (gw, gh) = (galley.size().x, galley.size().y);
+                let (pos, angle) = match st.dock {
+                    Dock::Left => (
+                        Pos2::new(rect.center().x - gh * 0.5, (rect.min.y + 12.0 + gw).min(rect.max.y - 4.0)),
+                        -std::f32::consts::FRAC_PI_2,
+                    ),
+                    _ => (Pos2::new(rect.center().x + gh * 0.5, rect.min.y + 12.0), std::f32::consts::FRAC_PI_2),
+                };
+                ui.painter().add(egui::Shape::Text(egui::epaint::TextShape::new(pos, galley, color).with_angle(angle)));
+                resp
+            });
+            let strip_rect = resp.response.rect;
+            let strip_resp = resp.inner;
+            let rt = self.panel_rt_mut(which);
+            rt.strip_rect = Some(strip_rect);
+            if strip_resp.hovered() || strip_resp.clicked() {
+                rt.peek = true;
+                rt.left_at = None;
+            }
+        }
+    }
+
+    fn draw_floating_and_overlays(&mut self, ctx: &egui::Context) {
+        self.draw_floating_panel(ctx, WhichPanel::Order);
+        self.draw_floating_panel(ctx, WhichPanel::Side);
+        self.draw_panel_overlay(ctx, WhichPanel::Order);
+        self.draw_panel_overlay(ctx, WhichPanel::Side);
+    }
+
+    fn draw_floating_panel(&mut self, ctx: &egui::Context, which: WhichPanel) {
+        let st = self.panel_state(which);
+        if !st.shown || st.dock != Dock::Floating {
+            let rt = self.panel_rt_mut(which);
+            rt.float_rect = None;
+            rt.float_dragging = false;
+            rt.float_drop = None;
+            return;
+        }
+        let mut open = true;
+        let screen = ctx.content_rect();
+        let w = self.panel_rt(which).width.clamp(160.0, 420.0);
+        let def_pos = match which {
+            WhichPanel::Order => Pos2::new(40.0, 140.0),
+            WhichPanel::Side => Pos2::new((screen.max.x - w - 40.0).max(40.0), 140.0),
+        };
+        let resp = egui::Window::new(which.title())
+            .id(egui::Id::unique(which.float_id()))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_pos(def_pos)
+            .default_size(egui::vec2(w, 480.0))
+            .show(ctx, |ui| {
+                self.panel_contents(which, ui);
+            });
+        if !open {
+            let mut next = self.panel_state(which);
+            next.shown = false;
+            self.set_panel_state(which, next);
+            return;
+        }
+        let st_now = self.panel_state(which);
+        if !st_now.shown || st_now.dock != Dock::Floating {
+            let rt = self.panel_rt_mut(which);
+            rt.float_rect = None;
+            rt.float_dragging = false;
+            rt.float_drop = None;
+            return;
+        }
+        if let Some(r) = resp.as_ref().map(|r| r.response.rect) {
+            let rt = self.panel_rt_mut(which);
+            rt.float_rect = Some(r);
+            rt.width = r.width().clamp(160.0, 480.0);
+        }
+        let ptr = ctx.pointer_latest_pos();
+        let edge = ptr.and_then(|q| {
+            if q.x <= screen.min.x + STRIP_W {
+                Some(Dock::Left)
+            } else if q.x >= screen.max.x - STRIP_W {
+                Some(Dock::Right)
+            } else {
+                None
+            }
+        });
+        let dragging = resp.as_ref().is_some_and(|r| r.response.dragged()) && self.order_drag.is_none() && self.lib_drag.is_none();
+        let stopped = resp.as_ref().is_some_and(|r| r.response.drag_stopped());
+        if dragging {
+            let rt = self.panel_rt_mut(which);
+            rt.float_dragging = true;
+            rt.float_drop = edge;
+            if let Some(side) = edge {
+                let stripe = match side {
+                    Dock::Left => Rect::from_min_max(screen.min, Pos2::new(screen.min.x + STRIP_W, screen.max.y)),
+                    Dock::Right => Rect::from_min_max(Pos2::new(screen.max.x - STRIP_W, screen.min.y), screen.max),
+                    Dock::Floating => Rect::NOTHING,
+                };
+                let tag = match which {
+                    WhichPanel::Order => "dock_stripe_order",
+                    WhichPanel::Side => "dock_stripe_side",
+                };
+                let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique(tag)));
+                p.rect_filled(stripe, 0.0, Color32::from_rgba_unmultiplied(30, 110, 240, 95));
+                p.rect_stroke(stripe, 0.0, Stroke::new(2.0, Color32::from_rgb(30, 110, 240)), StrokeKind::Inside);
+            }
+        } else if self.panel_rt(which).float_dragging && (stopped || ctx.input(|i| !i.pointer.any_down())) {
+            let target = edge.or(self.panel_rt(which).float_drop);
+            let rt = self.panel_rt_mut(which);
+            rt.float_dragging = false;
+            rt.float_drop = None;
+            if let Some(dock) = target {
+                let mut next = self.panel_state(which);
+                next.dock = dock;
+                next.auto_hide = false;
+                self.set_panel_state(which, next);
+            }
+        } else {
+            let rt = self.panel_rt_mut(which);
+            rt.float_dragging = false;
+            rt.float_drop = None;
+        }
+    }
+
+    fn draw_panel_overlay(&mut self, ctx: &egui::Context, which: WhichPanel) {
+        let st = self.panel_state(which);
+        if !st.shown || st.dock == Dock::Floating || !st.auto_hide || !self.panel_rt(which).peek {
+            self.panel_rt_mut(which).overlay_rect = None;
+            return;
+        }
+        let Some(strip_rect) = self.panel_rt(which).strip_rect else { return };
+        let w = self.panel_rt(which).width.clamp(160.0, 480.0);
+        let h = strip_rect.height().max(120.0);
+        let pos = match st.dock {
+            Dock::Left => Pos2::new(strip_rect.max.x, strip_rect.min.y),
+            Dock::Right => Pos2::new((strip_rect.min.x - w).max(0.0), strip_rect.min.y),
+            Dock::Floating => return,
+        };
+        let area = egui::Area::new(egui::Id::unique(which.overlay_id()))
+            .order(egui::Order::Foreground)
+            .fixed_pos(pos)
+            .interactable(true)
+            .show(ctx, |ui| {
+                let frame = egui::Frame::window(ui.style());
+                let pad = frame.inner_margin.sum();
+                let inner_w = (w - pad.x).max(120.0);
+                let inner_h = (h - pad.y).max(100.0);
+                frame.show(ui, |ui| {
+                    ui.set_width(inner_w);
+                    ui.set_min_height(inner_h);
+                    ui.set_max_height(inner_h);
+                    ui.vertical(|ui| {
+                        self.panel_contents(which, ui);
+                    });
+                });
+            });
+        let overlay_rect = area.response.rect;
+        let st_now = self.panel_state(which);
+        if !st_now.shown || st_now.dock == Dock::Floating || !st_now.auto_hide {
+            let rt = self.panel_rt_mut(which);
+            rt.peek = false;
+            rt.left_at = None;
+            rt.overlay_rect = None;
+            return;
+        }
+        self.panel_rt_mut(which).overlay_rect = Some(overlay_rect);
+        let ptr = ctx.pointer_latest_pos();
+        let over = ptr.is_some_and(|q| strip_rect.contains(q) || overlay_rect.contains(q));
+        let busy = ctx.input(|i| i.pointer.any_down())
+            || self.order_drag.is_some()
+            || self.lib_drag.is_some()
+            || egui::Popup::is_any_open(ctx)
+            || ctx.egui_wants_keyboard_input();
+        if over || busy {
+            self.panel_rt_mut(which).left_at = None;
+        } else {
+            let now = ctx.input(|i| i.time);
+            let left = *self.panel_rt_mut(which).left_at.get_or_insert(now);
+            let elapsed = now - left;
+            if elapsed >= AUTO_HIDE_DELAY {
+                let rt = self.panel_rt_mut(which);
+                rt.peek = false;
+                rt.left_at = None;
+                rt.overlay_rect = None;
+            } else {
+                ctx.request_repaint_after(Duration::from_secs_f64((AUTO_HIDE_DELAY - elapsed).max(0.02)));
+            }
+        }
+    }
+
+    fn order_contents(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut self.left_tab, LeftTab::Order, RichText::new("Ordem").strong()).on_hover_text("Ordem de costura: os objetos na ordem em que são bordados");
+            ui.selectable_value(&mut self.left_tab, LeftTab::Shapes, RichText::new("Formas").strong()).on_hover_text("Biblioteca de formas prontas: clique ou arraste para a tela");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                self.panel_menu(ui, WhichPanel::Order);
+            });
+        });
+        if self.left_tab == LeftTab::Shapes {
+            self.order_drag = None;
+            self.shapes_panel(ui);
+            return;
+        }
+        ui.horizontal(|ui| {
+            let tip = self.tip_with_key("Costurar antes", Action::SewEarlier);
+            if ui.small_button("⬆").on_hover_text(tip).clicked() {
+                self.run_action(Action::SewEarlier);
+            }
+            let tip = self.tip_with_key("Costurar depois", Action::SewLater);
+            if ui.small_button("⬇").on_hover_text(tip).clicked() {
+                self.run_action(Action::SewLater);
+            }
+            let tip = self.tip_with_key("Otimizar ordem (agrupar cores)", Action::GroupColors);
+            if ui.small_button("🎨").on_hover_text(tip).clicked() {
+                self.run_action(Action::GroupColors);
+            }
+            let tip = self.tip_with_key("Excluir", Action::Delete);
+            if ui.small_button("🗑").on_hover_text(tip).clicked() {
+                self.run_action(Action::Delete);
+            }
+        });
+        ui.horizontal(|ui| {
+            if ui.selectable_value(&mut self.order_by_color, false, "Objetos").clicked() {
+                self.order_drag = None;
+            }
+            if ui.selectable_value(&mut self.order_by_color, true, "Por cor").clicked() {
+                self.order_drag = None;
+            }
+        });
+        ui.separator();
+        if self.order_drag.is_some() && ui.ctx().input(|x| x.key_pressed(egui::Key::Escape)) {
+            self.order_drag = None;
+            self.status = "Movimento cancelado".into();
+        }
+        if self.order_by_color {
+            if matches!(self.order_drag, Some(OrderDrag::Items)) {
+                self.order_drag = None;
+            }
+            self.order_colors_list(ui);
+        } else {
+            if matches!(self.order_drag, Some(OrderDrag::Color(_))) {
+                self.order_drag = None;
+            }
+            self.order_items_list(ui);
+        }
     }
 
     /// Draw the 2 px drop line and auto-scroll the list near its top/bottom edge.
@@ -4781,19 +6729,20 @@ impl App {
         }
     }
 
-    fn side_pane(&mut self, ui: &mut egui::Ui) {
-        egui::Panel::right("side").resizable(true).default_size(280.0).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.selectable_value(&mut self.side, Side::Color, "🎨 Cor");
-                ui.selectable_value(&mut self.side, Side::Sewing, "🖊 Costura");
-                ui.selectable_value(&mut self.side, Side::Text, "A Texto");
+    fn side_contents(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut self.side, Side::Color, "🎨 Cor");
+            ui.selectable_value(&mut self.side, Side::Sewing, "🖊 Costura");
+            ui.selectable_value(&mut self.side, Side::Text, "A Texto");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                self.panel_menu(ui, WhichPanel::Side);
             });
-            ui.separator();
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| match self.side {
-                Side::Color => self.color_pane(ui),
-                Side::Sewing => self.sewing_pane(ui),
-                Side::Text => self.text_pane(ui),
-            });
+        });
+        ui.separator();
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| match self.side {
+            Side::Color => self.color_pane(ui),
+            Side::Sewing => self.sewing_pane(ui),
+            Side::Text => self.text_pane(ui),
         });
     }
 
@@ -4884,6 +6833,18 @@ impl App {
     }
 
     fn sewing_pane(&mut self, ui: &mut egui::Ui) {
+        let mut simple = self.simple_sewing;
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut simple, true, "Iniciante")
+                .on_hover_text("Mostra só os ajustes principais (cor, tipo de ponto e densidade); os outros continuam como estão");
+            ui.selectable_value(&mut simple, false, "Especialista")
+                .on_hover_text("Mostra todos os ajustes de costura, direção, base, compensação e medidas");
+        });
+        if simple != self.simple_sewing {
+            self.simple_sewing = simple;
+            save_setting("modo_costura", if simple { "iniciante" } else { "especialista" });
+        }
+        ui.separator();
         let u = self.units;
         let shapes = self.selected_shapes();
         if shapes.is_empty() {
@@ -4901,6 +6862,71 @@ impl App {
         }
         let old = shapes.first().and_then(|i| shape_sew(&self.items, *i)).unwrap_or_else(|| self.defaults.clone());
         let mut s = old.clone();
+        self.guide_hover = None;
+        if self.simple_sewing {
+            let mut go_color: Option<Target> = None;
+            let color_row = |ui: &mut egui::Ui, label: &str, col: u8| -> bool {
+                ui.horizontal(|ui| {
+                    ui.label(label);
+                    let (r, resp) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), Sense::click());
+                    ui.painter().rect_filled(r, 3.0, c32(col));
+                    ui.painter().rect_stroke(r, 3.0, Stroke::new(1.0, Color32::from_gray(130)), StrokeKind::Inside);
+                    let text = format!("{:03} {}", col, threads::name(col));
+                    let btn = ui.add(egui::Button::new(text).frame(false)).on_hover_text("Clique para trocar a cor");
+                    resp.on_hover_text("Clique para trocar a cor").clicked() || btn.clicked()
+                })
+                .inner
+            };
+            ui.add_space(4.0);
+            ui.label(RichText::new("Costura da linha").strong());
+            if color_row(ui, "Cor:", s.line_color) {
+                go_color = Some(Target::Line);
+            }
+            egui::ComboBox::from_id_salt("line_kind").selected_text(s.line.label()).width(220.0).show_ui(ui, |ui| {
+                for k in LineKind::ALL {
+                    ui.selectable_value(&mut s.line, k, k.label());
+                }
+            });
+            if s.line == LineKind::Satin {
+                egui::Grid::new("line_grid_simple").num_columns(2).show(ui, |ui| {
+                    ui.label("Densidade");
+                    ui.add(egui::DragValue::new(&mut s.satin_density).range(1.0..=10.0).speed(0.05).suffix(" linhas/mm"));
+                    ui.end_row();
+                });
+            }
+            ui.separator();
+            ui.label(RichText::new("Costura da região").strong());
+            if color_row(ui, "Cor:", s.fill_color) {
+                go_color = Some(Target::Region);
+            }
+            egui::ComboBox::from_id_salt("fill_kind").selected_text(s.fill.label()).width(220.0).show_ui(ui, |ui| {
+                for k in FillKind::ALL {
+                    ui.selectable_value(&mut s.fill, k, k.label());
+                }
+            });
+            if s.fill != FillKind::None {
+                egui::Grid::new("fill_grid_simple").num_columns(2).show(ui, |ui| {
+                    ui.label("Densidade");
+                    ui.add(egui::DragValue::new(&mut s.fill_density).range(1.0..=10.0).speed(0.05).suffix(" linhas/mm"));
+                    ui.end_row();
+                });
+            }
+            ui.add_space(6.0);
+            ui.label(RichText::new("Os outros ajustes continuam como estão. Mude para Especialista para ver todos.").small().weak());
+            let pointer_down = ui.input(|i| i.pointer.any_down());
+            if !same_sew(&old, &s) {
+                let step = !self.attr_edit;
+                self.apply_sewing(&old, &s, step);
+                self.attr_edit = pointer_down;
+            } else if !pointer_down {
+                self.attr_edit = false;
+            }
+            if let Some(t) = go_color {
+                self.target = t;
+                self.side = Side::Color;
+            }
+            return;
+        }
         let mut guide_kill: Option<(usize, usize)> = None;
         self.guide_hover = None;
         ui.add_space(4.0);
@@ -5220,8 +7246,14 @@ impl App {
     }
 
     fn dialogs(&mut self, ctx: &egui::Context) {
-        if let Some(path) = self.files.ui(ctx) {
+        let picked = self.files.ui(ctx);
+        let from_start = self.from_start;
+        if !self.files.open || self.files.purpose != Purpose::Import {
+            self.from_start = false;
+        }
+        if let Some(path) = picked {
             match self.files.purpose {
+                Purpose::Import if from_start => self.open_from_start(path),
                 Purpose::Import | Purpose::OpenProject => self.open_path(path),
                 Purpose::TemplateImage => self.load_template(&path, false),
                 purpose => self.save_to(purpose, path),
@@ -5295,12 +7327,15 @@ impl App {
                     let a = ui.add(egui::DragValue::new(&mut w).range(30.0..=500.0).suffix(" mm")).changed();
                     ui.label("×");
                     let b = ui.add(egui::DragValue::new(&mut h).range(30.0..=500.0).suffix(" mm")).changed();
-                    if a || b {
+                    if (a || b) && (self.hoop.w != w || self.hoop.h != h) {
                         self.hoop = Hoop { w, h };
+                        self.edits += 1;
                     }
                 });
                 ui.label("Nome do bordado (gravado no PES):");
-                ui.text_edit_singleline(&mut self.doc_name);
+                if ui.text_edit_singleline(&mut self.doc_name).changed() {
+                    self.edits += 1;
+                }
             });
             self.design_dlg = open;
         }
@@ -5434,22 +7469,21 @@ impl App {
             }
         };
         if self.tool == Tool::Nodes && self.node_sel.is_some() {
-            if cmd(ui, true, "Excluir ponto", "Del") {
+            if cmd(ui, true, "Excluir ponto", &self.shortcut_text(Action::Delete)) {
                 self.delete_node();
             }
             ui.separator();
         }
-        if cmd(ui, has, "✂ Recortar", "Ctrl+X") {
-            self.copy();
-            self.delete_selected();
+        if cmd(ui, has, "✂ Recortar", &self.shortcut_text(Action::Cut)) {
+            self.run_action(Action::Cut);
         }
-        if cmd(ui, has, "🗐 Copiar", "Ctrl+C") {
-            self.copy();
+        if cmd(ui, has, "🗐 Copiar", &self.shortcut_text(Action::Copy)) {
+            self.run_action(Action::Copy);
         }
-        if cmd(ui, has, "📑 Duplicar", "Ctrl+D") {
-            self.duplicate();
+        if cmd(ui, has, "📑 Duplicar", &self.shortcut_text(Action::Duplicate)) {
+            self.run_action(Action::Duplicate);
         }
-        if cmd(ui, !self.clipboard.is_empty(), "📋 Colar aqui", "Ctrl+V") {
+        if cmd(ui, !self.clipboard.is_empty(), "📋 Colar aqui", &self.shortcut_text(Action::Paste)) {
             let at = self.menu_at;
             self.paste(at);
         }
@@ -5457,7 +7491,7 @@ impl App {
         if cmd(ui, attr_src && shapes, "🖌 Colar atributos", "") {
             self.paste_attributes();
         }
-        if cmd(ui, has, "🗑 Excluir", "Del") {
+        if cmd(ui, has, "🗑 Excluir", &self.shortcut_text(Action::Delete)) {
             self.delete_selected();
         }
         ui.separator();
@@ -5529,9 +7563,8 @@ impl App {
             let s = self.sel.clone();
             self.set_lock(s, true);
         }
-        if cmd(ui, has, "🎯 Centralizar no bastidor", "") {
-            let c = self.sel_bbox().center();
-            self.transform_selected(Affine::translate(-c.x, -c.y));
+        if cmd(ui, has, "🎯 Centralizar no bastidor", &self.shortcut_text(Action::Center)) {
+            self.run_action(Action::Center);
         }
         ui.add_enabled_ui(many, |ui| {
             ui.menu_button("⫼ Alinhar", |ui| {
@@ -5544,11 +7577,11 @@ impl App {
             });
         });
         ui.separator();
-        if cmd(ui, self.sel.len() >= 2, "▣ Agrupar", "Ctrl+G") {
-            self.group_selected();
+        if cmd(ui, self.sel.len() >= 2, "▣ Agrupar", &self.shortcut_text(Action::Group)) {
+            self.run_action(Action::Group);
         }
-        if cmd(ui, grouped || multi_color, "⬚ Desagrupar", "Ctrl+Shift+G") {
-            self.ungroup_selected();
+        if cmd(ui, grouped || multi_color, "⬚ Desagrupar", &self.shortcut_text(Action::Ungroup)) {
+            self.run_action(Action::Ungroup);
         }
         if cmd(ui, multi_color, "🎨 Dividir pontos por cor", "") {
             self.divide_by_color();
@@ -5575,9 +7608,10 @@ impl App {
         });
         if cmd(ui, shapes, "🖊 Atributos de costura…", "") {
             self.side = Side::Sewing;
+            self.reveal_panel(WhichPanel::Side);
         }
-        if cmd(ui, !self.items.is_empty(), "Selecionar tudo", "Ctrl+A") {
-            self.sel = (0..self.items.len()).collect();
+        if cmd(ui, !self.items.is_empty(), "Selecionar tudo", &self.shortcut_text(Action::SelectAll)) {
+            self.run_action(Action::SelectAll);
         }
     }
 
@@ -5882,13 +7916,17 @@ impl App {
             (Some(i), true) => {
                 if i < list.len() {
                     list.remove(i);
+                    self.edits += 1;
                 }
                 self.status = "Linha-guia apagada".into();
             }
             (None, true) => {}
             (Some(i), false) => {
                 if let Some(v) = list.get_mut(i) {
-                    *v = pos;
+                    if (*v - pos).abs() > 1e-9 {
+                        *v = pos;
+                        self.edits += 1;
+                    }
                 }
                 self.status = format!("Linha-guia em {}", self.units.fmt(pos));
             }
@@ -5898,6 +7936,7 @@ impl App {
                     return;
                 }
                 list.push(pos);
+                self.edits += 1;
                 self.show_guides = true;
                 self.status = format!("Linha-guia {} em {}: os objetos encostam nela; arraste-a de volta para a régua para apagar", if vertical { "vertical" } else { "horizontal" }, self.units.fmt(pos));
             }

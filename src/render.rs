@@ -431,7 +431,7 @@ mod tests {
     #[test]
     fn cut_points_counts_trims() {
         // two separate segments of one colour -> 1 cut, at end of first segment
-        let runs = vec![Run { color: 2, segs: vec![vec![p(0.0, 0.0), p(5.0, 0.0)], vec![p(10.0, 0.0), p(15.0, 0.0)]] }];
+        let runs = vec![Run::new(2, vec![vec![p(0.0, 0.0), p(5.0, 0.0)], vec![p(10.0, 0.0), p(15.0, 0.0)]])];
         let stream = stitch::to_stream(&runs);
         let cuts = cut_points(&stream);
         assert_eq!(cuts.len(), 1);
@@ -440,13 +440,13 @@ mod tests {
 
         // a colour change is not a cut
         let two = vec![
-            Run { color: 2, segs: vec![vec![p(0.0, 0.0), p(5.0, 0.0)]] },
-            Run { color: 5, segs: vec![vec![p(20.0, 0.0), p(25.0, 0.0)]] },
+            Run::new(2, vec![vec![p(0.0, 0.0), p(5.0, 0.0)]]),
+            Run::new(5, vec![vec![p(20.0, 0.0), p(25.0, 0.0)]]),
         ];
         assert!(cut_points(&stitch::to_stream(&two)).is_empty());
 
         // a long move split in several trimmed jumps counts once
-        let long = vec![Run { color: 2, segs: vec![vec![p(0.0, 0.0), p(5.0, 0.0)], vec![p(60.0, 0.0), p(65.0, 0.0)]] }];
+        let long = vec![Run::new(2, vec![vec![p(0.0, 0.0), p(5.0, 0.0)], vec![p(60.0, 0.0), p(65.0, 0.0)]])];
         let stream = stitch::to_stream(&long);
         let trimmed = stream.iter().filter(|c| matches!(c, Cmd::Jump(_, true))).count();
         assert!(trimmed > 1);
@@ -468,7 +468,7 @@ mod tests {
             s
         };
         for seg in [vec![p(-4.0, 0.0), p(4.0, 0.0)], vec![p(4.0, 0.0), p(-4.0, 0.0)]] {
-            let runs = vec![Run { color: 2, segs: vec![seg] }];
+            let runs = vec![Run::new(2, vec![seg])];
             let top = render(&runs, &view(Look { thread_mm: 0.8, shine: 1.0, light_deg: 0.0 }));
             assert!(lum(&top, 35..40) > lum(&top, 40..45), "lit from top should be brighter in upper half");
             let bot = render(&runs, &view(Look { thread_mm: 0.8, shine: 1.0, light_deg: 180.0 }));
@@ -476,7 +476,7 @@ mod tests {
         }
 
         // shine 0 gives lower max brightness than shine 2
-        let runs = vec![Run { color: 2, segs: vec![vec![p(-4.0, 0.0), p(4.0, 0.0)]] }];
+        let runs = vec![Run::new(2, vec![vec![p(-4.0, 0.0), p(4.0, 0.0)]])];
         let max_lum = |img: &RgbImage| -> u32 {
             let mut m = 0u32;
             for y in 35..45 {
