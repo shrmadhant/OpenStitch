@@ -5,7 +5,8 @@ use crate::filedlg::{FileDialog, Purpose};
 use crate::geom::*;
 use crate::stitch::{self, Cache, Cmd};
 use crate::prims::{self, ArcKind, Param, Prim};
-use crate::{ops, pes, shapelib, svgimp, text, threads, trace};
+use crate::measure::{self, Units};
+use crate::{ops, pes, render, shapelib, svgimp, text, threads, trace};
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -27,6 +28,8 @@ enum Tool {
     Arc,
     /// free-hand pencil
     Pencil,
+    /// measure distance and angle between two points
+    Measure,
 }
 
 /// Arrow keys move the selection this much (mm); with Shift, the big step.
@@ -85,6 +88,12 @@ fn lasso_hits(items: &[Item], loop_pts: &[P]) -> Vec<usize> {
         .collect()
 }
 
+/// Gap (0..=centers.len()) where a row dropped at screen y lands:
+/// the number of rows whose vertical centre is above y.
+fn drop_slot(centers: &[f32], y: f32) -> usize {
+    centers.iter().filter(|&&c| c < y).count()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -111,6 +120,135 @@ mod tests {
         assert_eq!(items[1].bbox().min.x, before.min.x);
         assert!((items[0].bbox().min.x - (-5.0 + ARROW_STEP)).abs() < 1e-9);
     }
+
+    /// The whole window, driven by a simulated mouse.
+    struct Mouse {
+        app: App,
+        ctx: egui::Context,
+        frame: eframe::Frame,
+        time: f64,
+    }
+
+    impl Mouse {
+        fn new() -> Self {
+            let ctx = egui::Context::default();
+            let app = App::new(&eframe::CreationContext::_new_kittest(ctx.clone()), Some(PathBuf::from("unused.png")));
+            let mut m = Mouse { app, ctx, frame: eframe::Frame::_new_kittest(), time: 0.0 };
+            m.app.shot = None;
+            m.step(vec![]);
+            m.step(vec![]);
+            m
+        }
+
+        fn step(&mut self, events: Vec<egui::Event>) {
+            self.time += 0.05;
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1360.0, 860.0))),
+                time: Some(self.time),
+                events,
+                ..Default::default()
+            };
+            let (app, frame) = (&mut self.app, &mut self.frame);
+            self.ctx.run_ui(raw, |ui| eframe::App::ui(app, ui, frame)).textures_delta.clear();
+        }
+
+        fn button(&mut self, pos: Pos2, pressed: bool) {
+            self.step(vec![egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() }]);
+        }
+
+        fn click(&mut self, at: Pos2) {
+            self.step(vec![egui::Event::PointerMoved(at)]);
+            self.button(at, true);
+            self.button(at, false);
+            self.step(vec![]);
+        }
+
+        /// Press at `a`, move to `b` in steps; released only if asked.
+        fn drag(&mut self, a: Pos2, b: Pos2, release: bool) {
+            self.step(vec![egui::Event::PointerMoved(a)]);
+            self.button(a, true);
+            for k in 1..=8 {
+                self.step(vec![egui::Event::PointerMoved(a.lerp(b, k as f32 / 8.0))]);
+            }
+            if release {
+                self.button(b, false);
+                self.step(vec![]);
+            }
+        }
+
+        fn names(&self) -> Vec<&str> {
+            self.app.items.iter().map(|i| i.name.as_str()).collect()
+        }
+    }
+
+    #[test]
+    fn drag_rows_with_the_mouse() {
+        let mut m = Mouse::new();
+        assert_eq!(m.names(), ["Coração", "Anel", "Estrela"]);
+        let rows = m.app.order_rects.clone();
+        assert_eq!(rows.len(), 3);
+        // grabbed by the thumbnail, which also takes clicks
+        let thumb = |i: usize| Pos2::new(rows[i].min.x + 36.0, rows[i].center().y);
+        m.click(thumb(1));
+        assert_eq!(m.app.sel, [1]);
+        // dropped at its own place, or away from the list: nothing changes
+        let undo = m.app.undo.len();
+        m.drag(thumb(0), thumb(0) + egui::vec2(0.0, 12.0), true);
+        m.drag(thumb(0), Pos2::new(700.0, 500.0), true);
+        // Esc cancels, even with the button still down
+        m.drag(thumb(0), rows[2].center_bottom(), false);
+        assert!(m.app.order_drag == Some(OrderDrag::Items));
+        m.step(vec![egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() }]);
+        m.button(rows[2].center_bottom(), false);
+        assert_eq!(m.names(), ["Coração", "Anel", "Estrela"]);
+        assert_eq!(m.app.undo.len(), undo);
+        // the first row to the end, one undo step
+        m.drag(thumb(0), rows[2].center_bottom(), true);
+        assert_eq!(m.names(), ["Anel", "Estrela", "Coração"]);
+        assert_eq!(m.app.sel, [2]);
+        assert_eq!(m.app.undo.len(), undo + 1);
+        // two selected rows move together
+        m.app.sel = vec![1, 2];
+        m.drag(thumb(2), rows[0].center_top(), true);
+        assert_eq!(m.names(), ["Estrela", "Coração", "Anel"]);
+        assert_eq!(m.app.sel, [0, 1]);
+        // a locked row stays
+        m.app.items[0].locked = true;
+        m.drag(thumb(0), rows[2].center_bottom(), true);
+        assert_eq!(m.names(), ["Estrela", "Coração", "Anel"]);
+    }
+
+    #[test]
+    fn drag_colors_with_the_mouse() {
+        let mut m = Mouse::new();
+        let mut heart = m.app.items[0].clone();
+        heart.name = "Coração 2".into();
+        m.app.items.push(heart);
+        m.app.order_by_color = true;
+        m.app.changed();
+        m.step(vec![]);
+        m.step(vec![]);
+        // red (two objects), blue, gold: gold to the top
+        let rows = m.app.order_rects.clone();
+        assert_eq!(rows.len(), 3);
+        m.drag(rows[2].center(), rows[0].center_top(), true);
+        assert_eq!(m.names(), ["Estrela", "Coração", "Coração 2", "Anel"]);
+        m.click(rows[1].center());
+        assert_eq!(m.app.sel, [1, 2]);
+    }
+
+    #[test]
+    fn drop_slot_positions() {
+        let cs = [20.0, 60.0, 100.0];
+        assert_eq!(drop_slot(&[], 10.0), 0);
+        assert_eq!(drop_slot(&cs, 0.0), 0);
+        assert_eq!(drop_slot(&cs, 20.0), 0);
+        assert_eq!(drop_slot(&cs, 20.1), 1);
+        assert_eq!(drop_slot(&cs, 59.9), 1);
+        assert_eq!(drop_slot(&cs, 80.0), 2);
+        assert_eq!(drop_slot(&cs, 100.0), 2);
+        assert_eq!(drop_slot(&cs, 140.0), 3);
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -136,6 +274,13 @@ enum LeftTab {
     Shapes,
 }
 
+/// Active drag-to-reorder in the sewing order panel.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OrderDrag {
+    Items,
+    Color(u8),
+}
+
 /// Pixels of a library thumbnail picture (drawn at 52 px).
 const LIB_THUMB_PX: usize = 96;
 
@@ -147,7 +292,7 @@ enum Target {
 
 enum Drag {
     None,
-    Move { start: P, orig: Vec<(usize, Item)>, bmin: P },
+    Move { start: P, orig: Vec<(usize, Item)>, bbox: BBox },
     Scale { handle: usize, bbox: BBox, orig: Vec<(usize, Item)> },
     Rotate { center: P, a0: f64, orig: Vec<(usize, Item)> },
     Box { start: P, cur: P },
@@ -168,6 +313,37 @@ enum Drag {
     NodeBox { start: P, cur: P },
     /// moving several picked points at once
     Nodes { start: P, orig: Vec<((usize, usize, usize), Node)> },
+    /// a guide line pulled from a ruler, or an existing one moved (`idx`);
+    /// dropped back on its ruler (`remove`), it goes away
+    RulerGuide { vertical: bool, idx: Option<usize>, pos: f64, remove: bool },
+    /// the measuring tool's line
+    Measure { start: P, cur: P },
+}
+
+/// Thickness of the rulers along the canvas edges (points).
+const RULER_PX: f32 = 18.0;
+/// How close (points) the pointer must be to grab a guide line.
+const GUIDE_GRAB_PX: f32 = 4.0;
+/// How close (points) a measured end must be to an outline point to stick to it.
+const MEASURE_SNAP_PX: f64 = 8.0;
+/// Side of the reference window's picture (points).
+const OVERVIEW_PX: f32 = 220.0;
+
+/// Length of the calibration bar: 10 cm, or 3 inches.
+fn calib_bar_mm(u: Units) -> f64 {
+    match u {
+        Units::Mm => 100.0,
+        Units::Inch => 3.0 * measure::MM_PER_INCH,
+    }
+}
+
+/// A length field shown and typed in the chosen unit; the value stays in mm.
+fn len_drag(v: &mut f64, u: Units) -> egui::DragValue<'_> {
+    let d = egui::DragValue::new(v);
+    match u {
+        Units::Mm => d.suffix(" mm"),
+        Units::Inch => d.custom_formatter(move |x, _| u.num(x)).custom_parser(move |t| u.parse(t)).suffix(" pol"),
+    }
 }
 
 /// Which arranged copy (or parallel lines) the Organizar dialog makes.
@@ -249,6 +425,7 @@ struct Template {
     width_mm: f64,
     opacity: f32,
     visible: bool,
+    above: bool,
 }
 
 struct TraceDlg {
@@ -283,6 +460,8 @@ pub struct App {
     cache: Cache,
     runs: Vec<Run>,
     stream: Vec<Cmd>,
+    /// thread cut positions in the current stream (command index, needle point)
+    cuts: Vec<(usize, P)>,
     dirty: bool,
     undo: Vec<Vec<Item>>,
     redo: Vec<Vec<Item>>,
@@ -293,7 +472,11 @@ pub struct App {
     show_stitches: bool,
     show_outlines: bool,
     realistic: bool,
+    /// realistic thread look (thickness, shine, light angle; saved)
+    look: render::Look,
+    look_dirty: bool,
     show_jumps: bool,
+    show_cuts: bool,
     show_grid: bool,
     snap: bool,
     grid_mm: f64,
@@ -359,6 +542,13 @@ pub struct App {
     shot_select: bool,
     /// the left panel: sewing order or the shape library
     left_tab: LeftTab,
+    /// list colours instead of individual objects in the sewing order panel
+    order_by_color: bool,
+    /// active drag-to-reorder in the sewing order panel
+    order_drag: Option<OrderDrag>,
+    /// where the rows of that list were drawn, for the mouse tests
+    #[cfg(test)]
+    order_rects: Vec<Rect>,
     /// the shape library, read when its panel first opens
     lib: Option<shapelib::Library>,
     lib_query: String,
@@ -378,6 +568,24 @@ pub struct App {
     arc_end: f64,
     /// the pencil closes the outline into a filled shape
     pencil_close: bool,
+    /// guide lines pulled from the rulers (saved with the project)
+    guides: RulerGuides,
+    show_guides: bool,
+    /// dragged objects and drawn points touch the guide lines
+    snap_guides: bool,
+    /// the grid as lines (every fifth stronger) instead of dots
+    grid_lines: bool,
+    /// lengths shown in mm or inches (saved)
+    units: Units,
+    /// screen calibration: real size of 100% zoom (saved; 1 = 96 points per inch)
+    screen_scale: f64,
+    /// the calibration window and the length the person measured on the screen
+    calib_open: bool,
+    calib_measured: f64,
+    /// the last measure, shown while the Medir tool is on
+    measure: Option<(P, P)>,
+    /// the reference window: the whole design small, with the visible area
+    overview: bool,
 }
 
 /// The AI prompt panel: which agent, its command templates and the request.
@@ -489,6 +697,8 @@ struct Theme {
     fabric: Color32,
     shadow: Color32,
     grid: Color32,
+    grid_line: Color32,
+    grid_major: Color32,
     axis: Color32,
     border: Color32,
     ruler_bg: Color32,
@@ -508,7 +718,9 @@ const LIGHT: Theme = Theme {
     fabric: Color32::WHITE,
     shadow: Color32::from_gray(150),
     grid: Color32::from_gray(170),
-    axis: Color32::from_gray(215),
+    grid_line: Color32::from_gray(232),
+    grid_major: Color32::from_gray(205),
+    axis: Color32::from_gray(150),
     border: Color32::from_gray(110),
     ruler_bg: Color32::from_rgb(248, 248, 248),
     ruler_ink: Color32::from_gray(80),
@@ -527,7 +739,9 @@ const DARK: Theme = Theme {
     fabric: Color32::from_rgb(56, 58, 62),
     shadow: Color32::from_rgb(10, 10, 12),
     grid: Color32::from_gray(92),
-    axis: Color32::from_gray(76),
+    grid_line: Color32::from_gray(66),
+    grid_major: Color32::from_gray(82),
+    axis: Color32::from_gray(125),
     border: Color32::from_gray(110),
     ruler_bg: Color32::from_rgb(34, 36, 40),
     ruler_ink: Color32::from_gray(170),
@@ -583,6 +797,30 @@ fn save_dark(dark: bool) {
     save_setting("dark", dark);
 }
 
+/// The saved realistic thread look (defaults when missing).
+fn load_look(s: &serde_json::Value) -> render::Look {
+    let def = render::Look::default();
+    let obj = s.get("visual_realista");
+    let f = |k: &str, d: f64| obj.and_then(|v| v.get(k)).and_then(|v| v.as_f64()).unwrap_or(d);
+    render::Look {
+        thread_mm: f("espessura_mm", def.thread_mm),
+        shine: f("brilho", def.shine),
+        light_deg: f("luz_graus", def.light_deg),
+    }
+    .clamped()
+}
+
+fn save_look(look: render::Look) {
+    save_setting(
+        "visual_realista",
+        serde_json::json!({
+            "espessura_mm": look.thread_mm,
+            "brilho": look.shine,
+            "luz_graus": look.light_deg,
+        }),
+    );
+}
+
 fn c32(idx: u8) -> Color32 {
     let c = threads::rgb(idx);
     Color32::from_rgb(c[0], c[1], c[2])
@@ -626,6 +864,7 @@ impl App {
             cache: Cache::default(),
             runs: Vec::new(),
             stream: Vec::new(),
+            cuts: Vec::new(),
             dirty: true,
             undo: Vec::new(),
             redo: Vec::new(),
@@ -636,7 +875,10 @@ impl App {
             show_stitches: true,
             show_outlines: false,
             realistic: true,
+            look: load_look(&settings),
+            look_dirty: false,
             show_jumps: false,
+            show_cuts: false,
             show_grid: true,
             snap: false,
             grid_mm: 10.0,
@@ -681,6 +923,10 @@ impl App {
             shot_circle: false,
             shot_select: false,
             left_tab: LeftTab::Order,
+            order_by_color: false,
+            order_drag: None,
+            #[cfg(test)]
+            order_rects: Vec::new(),
             lib: None,
             lib_query: String::new(),
             lib_cat: None,
@@ -693,7 +939,18 @@ impl App {
             arc_start: 180.0,
             arc_end: 0.0,
             pencil_close: false,
+            guides: RulerGuides::default(),
+            show_guides: true,
+            snap_guides: true,
+            grid_lines: false,
+            units: Units::from_key(settings.get("unidades").and_then(|v| v.as_str()).unwrap_or("mm")),
+            screen_scale: settings.get("escala_tela").and_then(|v| v.as_f64()).filter(|v| (0.3..=3.0).contains(v)).unwrap_or(1.0),
+            calib_open: false,
+            calib_measured: 100.0,
+            measure: None,
+            overview: false,
         };
+        app.calib_measured = calib_bar_mm(app.units);
         if agent_on {
             app.start_agent();
         }
@@ -716,7 +973,44 @@ impl App {
             // the last object selected with the circle-copy window open (after
             // the files given on the command line are opened)
             app.shot_circle = v.contains("circulo");
+            // etapa 11: guide lines, a measure, the reference window, inches
+            if v.contains("guias") {
+                app.guides = RulerGuides { x: vec![-30.0, 30.0], y: vec![-45.0] };
+                app.grid_lines = true;
+            }
+            if v.contains("medir") {
+                app.tool = Tool::Measure;
+                app.measure = Some((p(-30.0, -45.0), p(30.0, 20.0)));
+            }
+            app.overview = v.contains("referencia");
+            if v.contains("exibir") {
+                app.tab = Tab::View;
+            }
+            app.calib_open = v.contains("calibrar");
+            if v.contains("polegadas") {
+                app.units = Units::Inch;
+                app.calib_measured = calib_bar_mm(app.units);
+            }
+            if v.contains("cortes") {
+                app.show_cuts = true;
+                app.show_jumps = true;
+            }
+            if v.contains("porcor") {
+                app.order_by_color = true;
+            }
+            if v.contains("visual") {
+                app.tab = Tab::View;
+                app.look = render::Look { thread_mm: 0.6, shine: 1.6, light_deg: 90.0 };
+            }
+            if v.contains("imagem") {
+                app.tab = Tab::Image;
+            }
             app.ai.check_programs();
+        }
+        if let Ok(path) = std::env::var("OPENSTITCH_FUNDO") {
+            if !path.is_empty() {
+                app.load_template(std::path::Path::new(&path), true);
+            }
         }
         app
     }
@@ -779,7 +1073,9 @@ impl App {
         let old_len = self.items.len();
         let old = self.items.clone();
         let mut srv = crate::mcp::Server::with_doc(std::mem::take(&mut self.items), self.hoop, self.doc_name.clone());
+        srv.guides = self.guides.clone();
         let res = srv.call_result(name, args);
+        self.guides = std::mem::take(&mut srv.guides);
         let (items, hoop, doc_name) = srv.into_doc();
         if sig(&items) != before || hoop != self.hoop || doc_name != self.doc_name {
             self.items = old;
@@ -1396,6 +1692,7 @@ impl App {
         self.node_sel = None;
         self.doc_name = "Sem título".into();
         self.project_path = None;
+        self.guides = RulerGuides::default();
         if self.hoop != self.default_hoop {
             self.hoop = self.default_hoop;
             self.fit_pending = true;
@@ -1409,6 +1706,7 @@ impl App {
         }
         self.runs = stitch::build_runs(&self.items, &mut self.cache);
         self.stream = stitch::to_stream(&self.runs);
+        self.cuts = render::cut_points(&self.stream);
         if !self.sim_playing {
             self.sim_pos = f64::MAX;
         }
@@ -1518,6 +1816,7 @@ impl App {
                         it.touch();
                     }
                     self.hoop = p.hoop;
+                    self.guides = p.guias;
                     self.sel.clear();
                     self.doc_name = name;
                     self.project_path = Some(path.clone());
@@ -1528,6 +1827,20 @@ impl App {
                 Err(e) => self.status = format!("Erro no projeto: {e}"),
             },
             _ => self.status = "Tipo de arquivo não suportado".into(),
+        }
+    }
+
+    fn load_template(&mut self, path: &std::path::Path, above: bool) {
+        match image::open(path) {
+            Ok(img) => {
+                let rgba = img.to_rgba8();
+                let aspect = rgba.height() as f64 / rgba.width().max(1) as f64;
+                let tex = self.make_texture(&rgba, "template");
+                let width_mm = (self.hoop.w * 0.9).min(self.hoop.h * 0.9 / aspect.max(0.01));
+                self.template = Some(Template { tex, aspect, center: p(0.0, 0.0), width_mm, opacity: 0.5, visible: true, above });
+                self.status = "Modelo de fundo aberto: desenhe por cima com as ferramentas".into();
+            }
+            Err(e) => self.status = format!("Erro na imagem: {e}"),
         }
     }
 
@@ -1547,7 +1860,7 @@ impl App {
         self.rebuild();
         let res = match purpose {
             Purpose::SaveProject => {
-                let p = Project { format: "bordado-1".into(), hoop: self.hoop, items: self.items.clone() };
+                let p = Project { format: "bordado-1".into(), hoop: self.hoop, items: self.items.clone(), guias: self.guides.clone() };
                 serde_json::to_vec_pretty(&p).map_err(|e| e.to_string()).and_then(|d| std::fs::write(&path, d).map_err(|e| e.to_string()))
             }
             Purpose::ExportPes => std::fs::write(&path, pes::write_pes(&self.runs, &self.doc_name)).map_err(|e| e.to_string()),
@@ -1578,12 +1891,32 @@ impl App {
         p((v.x / self.zoom) as f64, (v.y / self.zoom) as f64)
     }
     fn snap_pt(&self, q: P) -> P {
-        if self.snap {
-            let g = self.grid_mm / 2.0;
-            p((q.x / g).round() * g, (q.y / g).round() * g)
-        } else {
-            q
+        measure::snap_point(q, self.snap.then_some(self.grid_mm / 2.0), self.guide_snap().as_ref())
+    }
+    /// The guide lines points should touch, with how close (mm) they must come.
+    fn guide_snap(&self) -> Option<(RulerGuides, f64)> {
+        (self.snap_guides && self.show_guides && !self.guides.is_empty()).then(|| (self.guides.clone(), measure::SNAP_PX / self.zoom as f64))
+    }
+    /// Screen points per mm at 100% zoom (after calibration).
+    fn base_zoom(&self) -> f32 {
+        (measure::BASE_PX_PER_MM * self.screen_scale) as f32
+    }
+    /// A measuring end: an outline point of a visible object when one is
+    /// close, else the grid and guide lines.
+    fn measure_point(&self, rect: Rect, q: P) -> P {
+        let s = self.w2s(rect, q);
+        let mut best: Option<(f32, P)> = None;
+        for it in self.items.iter().filter(|i| i.visible) {
+            if let Body::Shape(sh) = &it.body {
+                for n in sh.paths.iter().flat_map(|sp| sp.nodes.iter()) {
+                    let d = self.w2s(rect, n.p).distance(s);
+                    if d < MEASURE_SNAP_PX as f32 && best.map_or(true, |b| d < b.0) {
+                        best = Some((d, n.p));
+                    }
+                }
+            }
         }
+        best.map(|b| b.1).unwrap_or_else(|| self.snap_pt(q))
     }
     fn fit(&mut self, r: Rect) {
         let mut b = BBox { min: p(-self.hoop.w / 2.0, -self.hoop.h / 2.0), max: p(self.hoop.w / 2.0, self.hoop.h / 2.0) };
@@ -1942,23 +2275,47 @@ impl App {
     }
 
     fn optimize_order(&mut self) {
-        self.checkpoint();
-        let mut order: Vec<u8> = Vec::new();
-        for it in &self.items {
-            for c in it.colors() {
-                if !order.contains(&c) {
-                    order.push(c);
+        let order = ops::color_order(&self.items);
+        self.apply_color_order(&order);
+    }
+
+    /// Group objects stably by the given colour order, keeping one undo step
+    /// only when something actually changed.
+    fn apply_color_order(&mut self, order: &[u8]) {
+        let unique_revs = {
+            let mut r: Vec<u64> = self.items.iter().map(|i| i.rev).collect();
+            r.sort_unstable();
+            r.dedup();
+            r.len() == self.items.len()
+        };
+        let sel_revs: Vec<u64> = if unique_revs {
+            self.sel.iter().filter_map(|&i| self.items.get(i).map(|x| x.rev)).collect()
+        } else {
+            Vec::new()
+        };
+        let before = self.items.clone();
+        match ops::group_by_color(&mut self.items, order) {
+            None => {
+                self.status = "A ordem já está agrupada por cor".into();
+            }
+            Some(n) => {
+                let after = std::mem::replace(&mut self.items, before);
+                self.checkpoint();
+                self.items = after;
+                if unique_revs {
+                    self.sel = (0..self.items.len()).filter(|&i| sel_revs.contains(&self.items[i].rev)).collect();
+                } else {
+                    self.sel.clear();
                 }
+                self.node_sel = None;
+                self.changed();
+                self.status = if n > 0 {
+                    format!("Ordem agrupada por cor, mantendo a ordem dentro de cada cor; confira: {n} objeto(s) sobreposto(s) podem ter mudado de frente para trás")
+                } else {
+                    "Ordem agrupada por cor, mantendo a ordem dentro de cada cor".into()
+                };
             }
         }
-        let key = |it: &Item| it.colors().first().and_then(|c| order.iter().position(|o| o == c)).unwrap_or(usize::MAX);
-        let mut idx: Vec<usize> = (0..self.items.len()).collect();
-        idx.sort_by_key(|i| key(&self.items[*i]));
-        let mut slots: Vec<Option<Item>> = std::mem::take(&mut self.items).into_iter().map(Some).collect();
-        self.items = idx.iter().map(|i| slots[*i].take().unwrap()).collect();
-        self.sel.clear();
-        self.changed();
-        self.status = "Ordem de costura agrupada por cor".into();
     }
 
     /// Split every selected compound shape into its separate pieces.
@@ -2539,6 +2896,8 @@ impl eframe::App for App {
         self.dialogs(&ctx);
         self.arrange_window(&ctx);
         self.settings_window(&ctx);
+        self.calib_window(&ctx);
+        self.overview_window(&ctx);
         self.ai_window(&ctx);
         self.ai_poll();
         self.rebuild();
@@ -2779,6 +3138,143 @@ impl App {
 
     // ------------------------------------------------------------ general settings
 
+    /// Calibration: a bar of a known length drawn at 100% zoom; the person
+    /// measures it with a real ruler and types what they got.
+    fn calib_window(&mut self, ctx: &egui::Context) {
+        if !self.calib_open {
+            return;
+        }
+        let mut open = true;
+        let u = self.units;
+        let bar = calib_bar_mm(u);
+        let base = self.base_zoom();
+        let ink = self.theme().ink;
+        let mut apply: Option<f64> = None;
+        let at = self.canvas_rect.map_or(egui::pos2(380.0, 160.0), |r| r.min + egui::vec2(RULER_PX + 30.0, RULER_PX + 30.0));
+        egui::Window::new("Calibrar o tamanho real").open(&mut open).collapsible(false).resizable(false).default_pos(at).show(ctx, |ui| {
+            ui.label("Encoste uma régua de verdade na tela e meça a barra abaixo, de uma ponta à outra.");
+            ui.add_space(6.0);
+            let len = bar as f32 * base;
+            let (r, _) = ui.allocate_exact_size(egui::vec2(len + 24.0, 40.0), Sense::hover());
+            let x0 = r.min.x + 12.0;
+            let painter = ui.painter_at(r);
+            painter.rect_filled(Rect::from_min_size(Pos2::new(x0, r.min.y + 4.0), egui::vec2(len, 12.0)), 0.0, Color32::from_rgb(0, 170, 220));
+            // ticks every centimetre, or every quarter inch
+            let (tick, every) = if u == Units::Inch { (measure::MM_PER_INCH / 4.0, 4) } else { (10.0, 1) };
+            let n = (bar / tick).round() as usize;
+            for k in 0..=n {
+                let x = x0 + (k as f64 * tick) as f32 * base;
+                let major = k % every == 0;
+                painter.line_segment([Pos2::new(x, r.min.y + 4.0), Pos2::new(x, r.min.y + if major { 24.0 } else { 20.0 })], Stroke::new(1.0, ink));
+                if major {
+                    painter.text(Pos2::new(x, r.min.y + 26.0), Align2::CENTER_TOP, format!("{}", k / every), FontId::proportional(10.0), ink);
+                }
+            }
+            ui.label(format!("A barra deveria medir {} ({}).", u.fmt(bar), if u == Units::Inch { "marcas a cada 1/4 de polegada" } else { "marcas a cada centímetro" }));
+            ui.horizontal(|ui| {
+                ui.label("Na sua régua ela mede:");
+                ui.add(len_drag(&mut self.calib_measured, u).range(10.0..=1000.0).speed(0.2));
+            });
+            ui.label(RichText::new("Depois de calibrar, o zoom 1:1 (Exibir → Zoom) mostra o bordado do tamanho que ele sai no tecido.").small());
+            ui.horizontal(|ui| {
+                if ui.button("✔ Aplicar").clicked() {
+                    apply = Some((self.screen_scale * bar / self.calib_measured.max(1.0)).clamp(0.3, 3.0));
+                }
+                if ui.button("Voltar ao padrão").on_hover_text("96 pontos por polegada, o padrão das telas de computador").clicked() {
+                    apply = Some(1.0);
+                }
+            });
+        });
+        if let Some(scale) = apply {
+            let at_real = (self.zoom - self.base_zoom()).abs() < 1e-3;
+            self.screen_scale = scale;
+            save_setting("escala_tela", scale);
+            if at_real {
+                self.zoom = self.base_zoom();
+            }
+            self.calib_measured = bar;
+            self.status = format!("Tela calibrada: 1:1 agora mostra {:.2} pontos por mm", self.base_zoom());
+            open = false;
+        }
+        self.calib_open = open;
+    }
+
+    /// The reference window: the whole design small, with the part the canvas
+    /// shows; clicking or dragging there moves the view.
+    fn overview_window(&mut self, ctx: &egui::Context) {
+        if !self.overview {
+            return;
+        }
+        let Some(crect) = self.canvas_rect else { return };
+        let (hw, hh) = (self.hoop.w / 2.0, self.hoop.h / 2.0);
+        let mut wb = BBox { min: p(-hw, -hh), max: p(hw, hh) };
+        let st = stitch::stats(&self.runs);
+        if st.bbox.is_valid() {
+            wb.union(&st.bbox);
+        }
+        let pad = wb.w().max(wb.h()) * 0.04;
+        wb.min = wb.min - p(pad, pad);
+        wb.max = wb.max + p(pad, pad);
+        let aspect = (wb.h() / wb.w().max(1e-6)) as f32;
+        let size = if aspect > 1.0 { egui::vec2(OVERVIEW_PX / aspect, OVERVIEW_PX) } else { egui::vec2(OVERVIEW_PX, OVERVIEW_PX * aspect) };
+        let th = self.theme();
+        let mut open = true;
+        let mut go: Option<P> = None;
+        egui::Window::new("Janela de referência")
+            .open(&mut open)
+            .resizable(false)
+            .collapsible(true)
+            .default_pos(Pos2::new(crect.max.x - size.x - 40.0, crect.min.y + RULER_PX + 12.0))
+            .show(ctx, |ui| {
+                let (r, resp) = ui.allocate_exact_size(size, Sense::click_and_drag());
+                let k = size.x / wb.w() as f32;
+                let to = |q: P| Pos2::new(r.min.x + (q.x - wb.min.x) as f32 * k, r.min.y + (q.y - wb.min.y) as f32 * k);
+                let painter = ui.painter_at(r);
+                painter.rect_filled(r, 0.0, th.page_bg);
+                painter.rect_filled(Rect::from_two_pos(to(p(-hw, -hh)), to(p(hw, hh))), 0.0, th.fabric);
+                // the stitches, thinned out on big designs
+                let stride = (self.stream.len() / 4000).max(1);
+                let mut color = self.runs.first().map(|r| r.color).unwrap_or(20);
+                let mut line: Vec<Pos2> = Vec::new();
+                let flush = |line: &mut Vec<Pos2>, c: u8| {
+                    if line.len() >= 2 {
+                        painter.add(egui::Shape::line(std::mem::take(line), Stroke::new(1.0, c32(c))));
+                    }
+                    line.clear();
+                };
+                for (n, c) in self.stream.iter().enumerate() {
+                    match c {
+                        Cmd::Stitch(q) => {
+                            if n % stride == 0 || line.is_empty() {
+                                line.push(to(*q));
+                            }
+                        }
+                        Cmd::Jump(..) => flush(&mut line, color),
+                        Cmd::ColorChange(c) => {
+                            flush(&mut line, color);
+                            color = *c;
+                        }
+                        Cmd::End => {}
+                    }
+                }
+                flush(&mut line, color);
+                let vis = Rect::from_two_pos(to(self.s2w(crect, crect.min)), to(self.s2w(crect, crect.max))).intersect(r);
+                painter.rect_filled(vis, 0.0, Color32::from_rgba_unmultiplied(220, 40, 40, 12));
+                painter.rect_stroke(vis, 0.0, Stroke::new(1.5, Color32::from_rgb(220, 40, 40)), StrokeKind::Inside);
+                if resp.clicked() || resp.dragged() {
+                    if let Some(pp) = resp.interact_pointer_pos() {
+                        go = Some(p(wb.min.x + ((pp.x - r.min.x) / k) as f64, wb.min.y + ((pp.y - r.min.y) / k) as f64));
+                    }
+                }
+                resp.on_hover_text("Clique ou arraste para mostrar essa parte do desenho");
+            });
+        if let Some(q) = go {
+            // put that point in the middle of the canvas
+            self.pan = -egui::vec2(q.x as f32, q.y as f32) * self.zoom;
+        }
+        self.overview = open;
+    }
+
     fn settings_window(&mut self, ctx: &egui::Context) {
         use crate::assistant::KINDS;
         if !self.settings_open {
@@ -2996,8 +3492,14 @@ impl App {
                 }
                 O if m.command => self.files.show_for(Purpose::Import, ""),
                 Escape => {
-                    if !self.pen.is_empty() {
+                    if self.order_drag.is_some() {
+                        self.order_drag = None;
+                        self.status = "Movimento cancelado".into();
+                    } else if !self.pen.is_empty() {
                         self.pen.clear();
+                    } else if self.tool == Tool::Measure && self.measure.is_some() {
+                        self.measure = None;
+                        self.status = "Medida apagada".into();
                     } else if self.guide_ok(self.guide_sel).is_some() {
                         self.guide_sel = None;
                         self.status = "Linha de orientação desmarcada".into();
@@ -3302,7 +3804,14 @@ impl App {
             let mut remove = false;
             if let Some(t) = &mut self.template {
                 ui.vertical(|ui| {
-                    ui.checkbox(&mut t.visible, "Mostrar modelo");
+                    ui.horizontal(|ui| {
+                        ui.checkbox(&mut t.visible, "Mostrar modelo");
+                        ui.separator();
+                        ui.selectable_value(&mut t.above, false, "Por baixo")
+                            .on_hover_text("A imagem fica por baixo dos pontos do bordado");
+                        ui.selectable_value(&mut t.above, true, "Por cima")
+                            .on_hover_text("A imagem fica por cima dos pontos do bordado (com opacidade, para conferir o desenho)");
+                    });
                     ui.add(egui::Slider::new(&mut t.opacity, 0.05..=1.0).text("Opacidade"));
                     ui.add(egui::Slider::new(&mut t.width_mm, 10.0..=400.0).text("Largura mm"));
                     ui.label(RichText::new("Alt + arrastar move a imagem").small());
@@ -3322,7 +3831,33 @@ impl App {
         });
     }
 
+    /// Round dial (~44 px) to pick where the light comes from in realistic view.
+    fn light_dial(&mut self, ui: &mut egui::Ui) {
+        let (rect, resp) = ui.allocate_exact_size(egui::vec2(44.0, 44.0), Sense::click_and_drag());
+        if resp.clicked() || resp.dragged() {
+            if let Some(pos) = resp.interact_pointer_pos() {
+                let v = pos - rect.center();
+                if v.length_sq() > 1.0 {
+                    self.look.light_deg = (v.x as f64).atan2(-(v.y as f64)).to_degrees().rem_euclid(360.0).round().rem_euclid(360.0);
+                }
+            }
+        }
+        let c = rect.center();
+        let r = 16.5f32;
+        let lv = self.look.light();
+        let dot = c + egui::vec2(lv.x as f32, lv.y as f32) * r;
+        let p = ui.painter();
+        let vis = ui.visuals();
+        p.circle_filled(c, r, vis.extreme_bg_color);
+        p.circle_stroke(c, r, Stroke::new(1.2, vis.widgets.inactive.fg_stroke.color));
+        p.text(c, Align2::CENTER_CENTER, "Luz", FontId::proportional(10.0), vis.weak_text_color());
+        p.circle_filled(dot, 4.2, Color32::from_rgb(250, 195, 50));
+        p.circle_stroke(dot, 4.2, Stroke::new(1.0, Color32::from_rgb(120, 80, 10)));
+        resp.on_hover_text(format!("Direção da luz: {:.0}° (clique ou arraste para girar)", self.look.light_deg));
+    }
+
     fn tab_view(&mut self, ui: &mut egui::Ui) {
+        let u = self.units;
         group(ui, "Visualização", |ui| {
             ui.vertical(|ui| {
                 ui.checkbox(&mut self.show_stitches, "Mostrar pontos");
@@ -3334,29 +3869,132 @@ impl App {
             });
             ui.vertical(|ui| {
                 ui.checkbox(&mut self.show_outlines, "Mostrar contornos");
-                ui.checkbox(&mut self.show_jumps, "Mostrar saltos");
+                ui.checkbox(&mut self.show_jumps, "Mostrar saltos").on_hover_text("Linhas vermelhas onde a agulha anda sem costurar");
+                ui.checkbox(&mut self.show_cuts, format!("Mostrar cortes ({})", self.cuts.len()))
+                    .on_hover_text("Tesoura onde a máquina corta a linha antes de ir para outra parte da mesma cor");
             });
+        });
+        group(ui, "Visual realista", |ui| {
+            let before = self.look;
+            ui.add_enabled_ui(self.realistic, |ui| {
+                ui.horizontal_top(|ui| {
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().slider_width = 58.0;
+                        ui.horizontal(|ui| {
+                            ui.label("Espessura").on_hover_text("Espessura da linha. Só muda o desenho na tela, não os pontos");
+                            ui.add(
+                                egui::Slider::new(&mut self.look.thread_mm, render::THREAD_RANGE.0..=render::THREAD_RANGE.1)
+                                    .fixed_decimals(2)
+                                    .suffix(" mm"),
+                            )
+                            .on_hover_text("Só muda o desenho na tela, não os pontos");
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("Brilho");
+                            let mut pct = self.look.shine * 100.0;
+                            if ui
+                                .add(
+                                    egui::Slider::new(&mut pct, (render::SHINE_RANGE.0 * 100.0)..=(render::SHINE_RANGE.1 * 100.0))
+                                        .fixed_decimals(0)
+                                        .suffix("%"),
+                                )
+                                .changed()
+                            {
+                                self.look.shine = pct / 100.0;
+                            }
+                            if ui
+                                .add_enabled(self.look != render::Look::default(), egui::Button::new("Padrão").small())
+                                .on_hover_text("Restaura espessura, brilho e direção da luz padrão")
+                                .clicked()
+                            {
+                                self.look = render::Look::default();
+                            }
+                        });
+                    });
+                    self.light_dial(ui);
+                });
+            });
+            self.look = self.look.clamped();
+            if self.look != before {
+                self.look_dirty = true;
+            }
+            if self.look_dirty && !ui.input(|i| i.pointer.any_down()) {
+                save_look(self.look);
+                self.look_dirty = false;
+            }
         });
         group(ui, "Grade", |ui| {
             ui.vertical(|ui| {
                 ui.checkbox(&mut self.show_grid, "Mostrar grade");
                 ui.checkbox(&mut self.snap, "Ajustar à grade");
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut self.grid_lines, "Em linhas").on_hover_text("Grade em linhas (uma mais forte a cada 5) em vez de pontos; o centro do bastidor fica marcado pelos eixos");
+                    ui.add(len_drag(&mut self.grid_mm, u).range(1.0..=50.0)).on_hover_text("Espaço da grade");
+                });
             });
-            ui.add(egui::DragValue::new(&mut self.grid_mm).range(1.0..=50.0).suffix(" mm"));
+        });
+        group(ui, "Linhas-guia", |ui| {
+            ui.vertical(|ui| {
+                ui.checkbox(&mut self.show_guides, "Mostrar").on_hover_text("Arraste da régua (em cima ou à esquerda) para criar uma linha-guia; arraste-a de volta para a régua para apagar");
+                ui.checkbox(&mut self.snap_guides, "Encostar").on_hover_text("Objetos arrastados e pontos desenhados encostam nas linhas-guia próximas");
+                let n = self.guides.x.len() + self.guides.y.len();
+                if ui.add_enabled(n > 0, egui::Button::new(format!("🗑 Apagar ({n})")).small()).clicked() {
+                    self.guides = RulerGuides::default();
+                    self.status = "Linhas-guia apagadas".into();
+                }
+            });
+        });
+        group(ui, "Medidas", |ui| {
+            if big(ui, "📏", "Medir", self.tool == Tool::Measure)
+                .on_hover_text("Arraste entre dois pontos para ver a distância e o ângulo. As pontas encostam nos pontos dos contornos; Shift: ângulos de 15 em 15°; Esc apaga")
+                .clicked()
+            {
+                self.tool = if self.tool == Tool::Measure { Tool::Select } else { Tool::Measure };
+                if self.tool == Tool::Measure {
+                    self.status = "Medir: arraste de um ponto a outro".into();
+                }
+            }
+            ui.vertical(|ui| {
+                let mut units = self.units;
+                egui::ComboBox::from_id_salt("units").selected_text(units.label()).width(130.0).show_ui(ui, |ui| {
+                    for k in [Units::Mm, Units::Inch] {
+                        ui.selectable_value(&mut units, k, k.label());
+                    }
+                });
+                if units != self.units {
+                    self.units = units;
+                    self.calib_measured = calib_bar_mm(units);
+                    save_setting("unidades", units.key());
+                    self.status = format!("Medidas em {}", units.label().to_lowercase());
+                }
+                if small(ui, "📐 Calibrar tela…").on_hover_text("Ajuste o tamanho real: meça uma barra da tela com uma régua de verdade").clicked() {
+                    self.calib_open = true;
+                    self.calib_measured = calib_bar_mm(self.units);
+                }
+            });
         });
         group(ui, "Zoom", |ui| {
-            if small(ui, "🔍+").clicked() {
-                self.zoom *= 1.25;
-            }
-            if small(ui, "🔍−").clicked() {
-                self.zoom /= 1.25;
-            }
-            if small(ui, "⛶ Ajustar").clicked() {
-                self.fit_pending = true;
-            }
-            if small(ui, "1:1").on_hover_text("Tamanho real aproximado").clicked() {
-                self.zoom = 3.78;
-            }
+            ui.vertical(|ui| {
+                ui.horizontal(|ui| {
+                    if small(ui, "🔍+").clicked() {
+                        self.zoom *= 1.25;
+                    }
+                    if small(ui, "🔍−").clicked() {
+                        self.zoom /= 1.25;
+                    }
+                    if small(ui, "1:1").on_hover_text("Tamanho real (exato depois de calibrar a tela em Medidas → Calibrar)").clicked() {
+                        self.zoom = self.base_zoom();
+                    }
+                });
+                ui.horizontal(|ui| {
+                    if small(ui, "⛶ Ajustar").clicked() {
+                        self.fit_pending = true;
+                    }
+                    if small(ui, if self.overview { "🗺 Referência ✔" } else { "🗺 Referência" }).on_hover_text("Janela de referência: o desenho inteiro pequeno, com a área visível; clique ou arraste nela para ir a outra parte").clicked() {
+                        self.overview = !self.overview;
+                    }
+                });
+            });
         });
         group(ui, "Bastidor", |ui| {
             self.hoop_combo(ui);
@@ -3369,7 +4007,7 @@ impl App {
             .find(|h| h.1 == self.hoop.w && h.2 == self.hoop.h)
             .map(|h| h.0.to_string())
             .unwrap_or_else(|| format!("{} × {} mm", self.hoop.w, self.hoop.h));
-        egui::ComboBox::from_id_salt("hoop").selected_text(cur).width(150.0).show_ui(ui, |ui| {
+        egui::ComboBox::from_id_salt("hoop").selected_text(cur).width(124.0).show_ui(ui, |ui| {
             for h in HOOPS {
                 if ui.selectable_label(self.hoop.w == h.1 && self.hoop.h == h.2, h.0).clicked() {
                     self.hoop = Hoop { w: h.1, h: h.2 };
@@ -3442,6 +4080,7 @@ impl App {
     }
 
     fn tab_shape(&mut self, ui: &mut egui::Ui) {
+        let u = self.units;
         group(ui, "Selecionar", |ui| {
             if big(ui, "⬉", "Selecionar", self.tool == Tool::Select).clicked() {
                 self.tool = Tool::Select;
@@ -3463,7 +4102,7 @@ impl App {
             ui.vertical(|ui| {
                 ui.horizontal(|ui| {
                     ui.label("Cantos").on_hover_text("Raio dos cantos dos novos retângulos (0 = cantos retos). Para mudar um já desenhado, use o painel Costura → Medidas");
-                    ui.add(egui::DragValue::new(&mut self.corner_r).range(0.0..=200.0).speed(0.1).suffix(" mm"));
+                    ui.add(len_drag(&mut self.corner_r, u).range(0.0..=200.0).speed(0.1));
                 });
                 ui.horizontal(|ui| {
                     egui::ComboBox::from_id_salt("arc_kind").selected_text(self.arc_kind.label()).width(70.0).show_ui(ui, |ui| {
@@ -3574,9 +4213,10 @@ impl App {
                 ui.separator();
                 ui.label(format!("Cores: {}", st.colors));
                 ui.separator();
-                ui.label(format!("Tamanho: {:.1} × {:.1} mm", w, h));
+                let u = self.units;
+                ui.label(format!("Tamanho: {} × {}", u.num(w), u.fmt(h)));
                 ui.separator();
-                ui.label(format!("Bastidor: {} × {} mm", self.hoop.w, self.hoop.h));
+                ui.label(if u == Units::Mm { format!("Bastidor: {} × {} mm", self.hoop.w, self.hoop.h) } else { format!("Bastidor: {} × {}", u.num(self.hoop.w), u.fmt(self.hoop.h)) });
                 let hw = self.hoop.w / 2.0 + 0.01;
                 let hh = self.hoop.h / 2.0 + 0.01;
                 if st.bbox.is_valid() && (st.bbox.min.x < -hw || st.bbox.max.x > hw || st.bbox.min.y < -hh || st.bbox.max.y > hh) {
@@ -3595,10 +4235,10 @@ impl App {
                 }
                 ui.separator();
                 if let Some(c) = self.cursor_mm {
-                    ui.label(format!("x {:.1}  y {:.1} mm", c.x, c.y));
+                    ui.label(format!("x {}  y {}", u.num(c.x), u.fmt(c.y)));
                     ui.separator();
                 }
-                ui.label(format!("Zoom {:.0}%", self.zoom / 3.78 * 100.0));
+                ui.label(format!("Zoom {:.0}%", self.zoom / self.base_zoom() * 100.0));
                 ui.separator();
                 ui.label(&self.status);
             });
@@ -3681,6 +4321,7 @@ impl App {
     }
 
     fn shapes_panel(&mut self, ui: &mut egui::Ui) {
+        let u = self.units;
         if self.lib.is_none() {
             self.reload_library();
         }
@@ -3695,7 +4336,7 @@ impl App {
         });
         ui.horizontal(|ui| {
             ui.label("Tamanho");
-            ui.add(egui::DragValue::new(&mut self.lib_size).range(5.0..=300.0).speed(0.5).suffix(" mm")).on_hover_text("Lado maior da forma ao pô-la na tela; depois dá para mudar como qualquer objeto");
+            ui.add(len_drag(&mut self.lib_size, u).range(5.0..=300.0).speed(0.5)).on_hover_text("Lado maior da forma ao pô-la na tela; depois dá para mudar como qualquer objeto");
         });
         ui.separator();
         let found = self.lib.as_ref().map(|l| l.search(self.lib_cat.as_deref(), &self.lib_query)).unwrap_or_default();
@@ -3801,13 +4442,13 @@ impl App {
     }
 
     fn sewing_order(&mut self, ui: &mut egui::Ui) {
-        let row_sel = self.theme().row_sel;
         egui::Panel::left("order").resizable(true).default_size(184.0).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.selectable_value(&mut self.left_tab, LeftTab::Order, RichText::new("Ordem de costura").strong()).on_hover_text("Os objetos na ordem em que são bordados");
                 ui.selectable_value(&mut self.left_tab, LeftTab::Shapes, RichText::new("Formas").strong()).on_hover_text("Biblioteca de formas prontas: clique ou arraste para a tela");
             });
             if self.left_tab == LeftTab::Shapes {
+                self.order_drag = None;
                 self.shapes_panel(ui);
                 return;
             }
@@ -3825,81 +4466,319 @@ impl App {
                     self.delete_selected();
                 }
             });
+            ui.horizontal(|ui| {
+                if ui.selectable_value(&mut self.order_by_color, false, "Objetos").clicked() {
+                    self.order_drag = None;
+                }
+                if ui.selectable_value(&mut self.order_by_color, true, "Por cor").clicked() {
+                    self.order_drag = None;
+                }
+            });
             ui.separator();
-            let mut clicked: Option<(usize, bool)> = None;
-            let mut toggle: Option<usize> = None;
-            let mut lock_click: Option<usize> = None;
-            let add_mod = ui.input(|x| x.modifiers.command || x.modifiers.shift);
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            if self.order_drag.is_some() && ui.ctx().input(|x| x.key_pressed(egui::Key::Escape)) {
+                self.order_drag = None;
+                self.status = "Movimento cancelado".into();
+            }
+            if self.order_by_color {
+                if matches!(self.order_drag, Some(OrderDrag::Items)) {
+                    self.order_drag = None;
+                }
+                self.order_colors_list(ui);
+            } else {
+                if matches!(self.order_drag, Some(OrderDrag::Color(_))) {
+                    self.order_drag = None;
+                }
+                self.order_items_list(ui);
+            }
+        });
+    }
+
+    /// Draw the 2 px drop line and auto-scroll the list near its top/bottom edge.
+    /// None when the pointer is away from the list: dropping there cancels.
+    fn order_drag_feedback(ui: &mut egui::Ui, rects: &[Rect], pos: Pos2) -> Option<usize> {
+        let clip = ui.clip_rect();
+        if !clip.expand2(egui::vec2(40.0, 60.0)).contains(pos) {
+            return None;
+        }
+        let centers: Vec<f32> = rects.iter().map(|r| r.center().y).collect();
+        let slot = drop_slot(&centers, pos.y);
+        if !rects.is_empty() {
+            let y = if slot == 0 {
+                rects[0].min.y + 1.0
+            } else if slot >= rects.len() {
+                rects[rects.len() - 1].max.y - 1.0
+            } else {
+                (rects[slot - 1].max.y + rects[slot].min.y) * 0.5
+            };
+            let x0 = rects[0].min.x;
+            let x1 = rects[0].max.x;
+            ui.painter().line_segment([Pos2::new(x0, y), Pos2::new(x1, y)], Stroke::new(2.0, SEL_BLUE));
+        }
+        let margin = 28.0;
+        let dt = ui.input(|x| x.stable_dt).min(0.05);
+        let speed = 280.0;
+        if pos.y < clip.min.y + margin {
+            let k = ((clip.min.y + margin - pos.y) / margin).clamp(0.15, 2.0);
+            ui.scroll_with_delta(egui::vec2(0.0, speed * k * dt));
+            ui.ctx().request_repaint();
+        } else if pos.y > clip.max.y - margin {
+            let k = ((pos.y - (clip.max.y - margin)) / margin).clamp(0.15, 2.0);
+            ui.scroll_with_delta(egui::vec2(0.0, -speed * k * dt));
+            ui.ctx().request_repaint();
+        }
+        Some(slot)
+    }
+
+    /// Floating label by the pointer while dragging in the sewing order list.
+    fn draw_drag_badge(ctx: &egui::Context, text: &str) {
+        if let Some(pos) = ctx.pointer_latest_pos() {
+            let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("order_drag")));
+            let galley = p.layout_no_wrap(text.to_string(), FontId::proportional(12.0), Color32::WHITE);
+            let at = pos + egui::vec2(14.0, 14.0);
+            let r = Rect::from_min_size(at, galley.size()).expand(4.0);
+            p.rect_filled(r, 4.0, SEL_BLUE);
+            p.galley(at, galley, Color32::WHITE);
+        }
+    }
+
+    fn order_items_list(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        let row_sel = self.theme().row_sel;
+        let mut clicked: Option<(usize, bool)> = None;
+        let mut toggle: Option<usize> = None;
+        let mut lock_click: Option<usize> = None;
+        let mut drag_start: Option<usize> = None;
+        let add_mod = ui.input(|x| x.modifiers.command || x.modifiers.shift);
+        let dragging = self.order_drag == Some(OrderDrag::Items);
+        let mut row_rects: Vec<Rect> = Vec::with_capacity(self.items.len());
+        let drop_at = egui::ScrollArea::vertical()
+            .id_salt("order_items_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
                 for (i, it) in self.items.iter().enumerate() {
                     let selected = self.sel.contains(&i);
-                    egui::Frame::NONE
-                        .fill(if selected { row_sel } else { Color32::TRANSPARENT })
-                        .inner_margin(3)
-                        .corner_radius(3)
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new(format!("{}", i + 1)).small());
-                                let (rect, resp) = ui.allocate_exact_size(egui::vec2(44.0, 44.0), Sense::click());
-                                draw_thumb(ui.painter(), rect, it);
-                                if resp.clicked() {
-                                    clicked = Some((i, add_mod));
-                                }
-                                ui.vertical(|ui| {
-                                    let name: String = it.name.chars().take(18).collect();
-                                    if ui.selectable_label(selected, RichText::new(name).size(12.0)).clicked() {
+                    let dim = dragging && selected;
+                    let row = ui.scope_builder(egui::UiBuilder::new().id_salt(("order_row", i)).sense(Sense::drag()), |ui| {
+                        if dim {
+                            ui.multiply_opacity(0.4);
+                        }
+                        egui::Frame::NONE
+                            .fill(if selected { row_sel } else { Color32::TRANSPARENT })
+                            .inner_margin(3)
+                            .corner_radius(3)
+                            .show(ui, |ui| {
+                                ui.set_min_width((ui.available_width() - 6.0).max(0.0));
+                                ui.horizontal(|ui| {
+                                    ui.add(egui::Label::new(RichText::new(format!("{}", i + 1)).small()).selectable(false));
+                                    let (rect, resp) = ui.allocate_exact_size(egui::vec2(44.0, 44.0), Sense::click());
+                                    draw_thumb(ui.painter(), rect, it);
+                                    if resp.clicked() {
                                         clicked = Some((i, add_mod));
                                     }
-                                    ui.horizontal(|ui| {
-                                        let eye = if it.visible { "👁" } else { "—" };
-                                        if ui.small_button(eye).on_hover_text("Mostrar/ocultar").clicked() {
-                                            toggle = Some(i);
+                                    ui.vertical(|ui| {
+                                        let name: String = it.name.chars().take(18).collect();
+                                        if ui.selectable_label(selected, RichText::new(name).size(12.0)).clicked() {
+                                            clicked = Some((i, add_mod));
                                         }
-                                        let lock = if it.locked { "🔒" } else { "🔓" };
-                                        let tip = if it.locked { "Travado: não pode ser escolhido nem movido. Clique para destravar" } else { "Clique para travar (não poderá ser escolhido nem movido)" };
-                                        if ui.small_button(RichText::new(lock).weak()).on_hover_text(tip).clicked() {
-                                            lock_click = Some(i);
-                                        }
-                                        for c in it.colors().iter().take(5) {
-                                            let (r, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), Sense::hover());
-                                            ui.painter().rect_filled(r, 2.0, c32(*c));
-                                        }
+                                        ui.horizontal(|ui| {
+                                            let eye = if it.visible { "👁" } else { "—" };
+                                            if ui.small_button(eye).on_hover_text("Mostrar/ocultar").clicked() {
+                                                toggle = Some(i);
+                                            }
+                                            let lock = if it.locked { "🔒" } else { "🔓" };
+                                            let tip = if it.locked { "Travado: não pode ser escolhido nem movido. Clique para destravar" } else { "Clique para travar (não poderá ser escolhido nem movido)" };
+                                            if ui.small_button(RichText::new(lock).weak()).on_hover_text(tip).clicked() {
+                                                lock_click = Some(i);
+                                            }
+                                            for c in it.colors().iter().take(5) {
+                                                let (r, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), Sense::hover());
+                                                ui.painter().rect_filled(r, 2.0, c32(*c));
+                                            }
+                                        });
                                     });
                                 });
                             });
-                        });
+                    });
+                    row_rects.push(row.response.rect);
+                    if row.response.drag_started_by(egui::PointerButton::Primary) {
+                        drag_start = Some(i);
+                    }
                 }
-            });
-            if let Some(i) = lock_click {
-                let on = !self.items[i].locked;
-                self.set_lock(vec![i], on);
+                if dragging {
+                    ctx.pointer_latest_pos().and_then(|pos| Self::order_drag_feedback(ui, &row_rects, pos))
+                } else {
+                    None
+                }
+            })
+            .inner;
+        #[cfg(test)]
+        self.order_rects.clone_from(&row_rects);
+
+        if let Some(i) = drag_start {
+            if self.items[i].locked {
+                self.status = "Esse objeto está travado: clique no cadeado para destravar".into();
+            } else {
+                if !self.sel.contains(&i) {
+                    self.sel = vec![i];
+                    self.node_sel = None;
+                    self.run_pick = 0;
+                }
+                self.order_drag = Some(OrderDrag::Items);
+            }
+            clicked = None;
+        }
+        if self.order_drag == Some(OrderDrag::Items) {
+            ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+            let n = self.sel.len().max(1);
+            let label = if n == 1 { "Mover 1 objeto".to_string() } else { format!("Mover {n} objetos") };
+            Self::draw_drag_badge(&ctx, &label);
+            if drag_start.is_none() && ctx.input(|x| x.pointer.any_released() || !x.pointer.any_down()) {
+                self.order_drag = None;
+                if let Some(slot) = drop_at {
+                    let sel = self.sorted_sel();
+                    if !sel.is_empty() {
+                        let dst = slot - sel.iter().filter(|&&i| i < slot).count();
+                        let same = sel.iter().copied().eq(dst..dst + sel.len());
+                        if !same {
+                            self.checkpoint();
+                            let new_sel = ops::move_to(&mut self.items, &sel, slot);
+                            let count = new_sel.len();
+                            let at = new_sel.first().map(|i| i + 1).unwrap_or(1);
+                            self.sel = new_sel;
+                            self.node_sel = None;
+                            self.changed();
+                            self.status = format!("{count} objeto(s) agora em {at} na ordem de costura");
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(i) = lock_click {
+            let on = !self.items[i].locked;
+            self.set_lock(vec![i], on);
+            clicked = None;
+        }
+        if let Some((i, _)) = clicked {
+            if self.items[i].locked {
+                self.status = "Esse objeto está travado: clique no cadeado para destravar".into();
                 clicked = None;
             }
-            if let Some((i, _)) = clicked {
-                if self.items[i].locked {
-                    self.status = "Esse objeto está travado: clique no cadeado para destravar".into();
-                    clicked = None;
-                }
-            }
-            if let Some((i, add)) = clicked {
-                if add {
-                    if let Some(pos) = self.sel.iter().position(|x| *x == i) {
-                        self.sel.remove(pos);
-                    } else {
-                        self.sel.push(i);
-                    }
+        }
+        if let Some((i, add)) = clicked {
+            if add {
+                if let Some(pos) = self.sel.iter().position(|x| *x == i) {
+                    self.sel.remove(pos);
                 } else {
-                    self.sel = vec![i];
+                    self.sel.push(i);
                 }
-                self.node_sel = None;
-                self.run_pick = 0;
+            } else {
+                self.sel = vec![i];
             }
-            if let Some(i) = toggle {
-                self.checkpoint();
-                self.items[i].visible = !self.items[i].visible;
-                self.changed();
+            self.node_sel = None;
+            self.run_pick = 0;
+        }
+        if let Some(i) = toggle {
+            self.checkpoint();
+            self.items[i].visible = !self.items[i].visible;
+            self.changed();
+        }
+    }
+
+    fn order_colors_list(&mut self, ui: &mut egui::Ui) {
+        ui.label(RichText::new("Arraste uma cor para mudar a ordem; dentro de cada cor a ordem é mantida.").small().weak());
+        let colors = ops::color_order(&self.items);
+        let ctx = ui.ctx().clone();
+        let row_sel = self.theme().row_sel;
+        let dragging = match self.order_drag {
+            Some(OrderDrag::Color(c)) => Some(c),
+            _ => None,
+        };
+        let mut color_click: Option<u8> = None;
+        let mut drag_start: Option<u8> = None;
+        let mut row_rects: Vec<Rect> = Vec::with_capacity(colors.len());
+        let drop_at = egui::ScrollArea::vertical()
+            .id_salt("order_colors_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                if colors.is_empty() {
+                    ui.label(RichText::new("Nenhuma cor no desenho.").small().weak());
+                }
+                for &c in &colors {
+                    let count = self.items.iter().filter(|it| it.colors().first() == Some(&c)).count();
+                    let selected = self.sel.iter().any(|&i| self.items.get(i).and_then(|it| it.colors().first().copied()) == Some(c));
+                    let dim = dragging == Some(c);
+                    let row = ui.scope_builder(egui::UiBuilder::new().id_salt(("order_color_row", c)).sense(Sense::click_and_drag()), |ui| {
+                        if dim {
+                            ui.multiply_opacity(0.4);
+                        }
+                        egui::Frame::NONE
+                            .fill(if selected { row_sel } else { Color32::TRANSPARENT })
+                            .inner_margin(4)
+                            .corner_radius(3)
+                            .show(ui, |ui| {
+                                ui.set_min_width((ui.available_width() - 8.0).max(0.0));
+                                ui.horizontal(|ui| {
+                                    let (r, _) = ui.allocate_exact_size(egui::vec2(22.0, 22.0), Sense::hover());
+                                    ui.painter().rect_filled(r, 3.0, c32(c));
+                                    ui.painter().rect_stroke(r, 3.0, Stroke::new(1.0, Color32::from_gray(130)), StrokeKind::Inside);
+                                    ui.vertical(|ui| {
+                                        ui.add(egui::Label::new(RichText::new(format!("{:03} {}", c, threads::name(c))).size(12.0)).selectable(false));
+                                        let lbl = if count == 1 { "1 objeto".to_string() } else { format!("{count} objetos") };
+                                        ui.add(egui::Label::new(RichText::new(lbl).small().weak()).selectable(false));
+                                    });
+                                });
+                            });
+                    });
+                    row_rects.push(row.response.rect);
+                    if row.response.drag_started_by(egui::PointerButton::Primary) {
+                        drag_start = Some(c);
+                    } else if row.response.clicked() {
+                        color_click = Some(c);
+                    }
+                }
+                if dragging.is_some() {
+                    ctx.pointer_latest_pos().and_then(|pos| Self::order_drag_feedback(ui, &row_rects, pos))
+                } else {
+                    None
+                }
+            })
+            .inner;
+        #[cfg(test)]
+        self.order_rects.clone_from(&row_rects);
+
+        if let Some(c) = drag_start {
+            self.order_drag = Some(OrderDrag::Color(c));
+            color_click = None;
+        }
+        if let Some(c) = color_click {
+            let picked: Vec<usize> = (0..self.items.len())
+                .filter(|&i| !self.items[i].locked && self.items[i].colors().first() == Some(&c))
+                .collect();
+            self.sel = picked;
+            self.node_sel = None;
+            self.run_pick = 0;
+            if self.sel.is_empty() {
+                self.status = "Todos os objetos dessa cor estão travados".into();
             }
-        });
+        }
+        if let Some(OrderDrag::Color(drag_c)) = self.order_drag {
+            ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+            Self::draw_drag_badge(&ctx, threads::name(drag_c));
+            if drag_start.is_none() && ctx.input(|x| x.pointer.any_released() || !x.pointer.any_down()) {
+                self.order_drag = None;
+                if let Some(slot) = drop_at {
+                    if let Some(from) = colors.iter().position(|&x| x == drag_c) {
+                        let mut new_order = colors.clone();
+                        new_order.remove(from);
+                        let dst = if slot > from { slot - 1 } else { slot }.min(new_order.len());
+                        new_order.insert(dst, drag_c);
+                        if new_order != colors {
+                            self.apply_color_order(&new_order);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fn side_pane(&mut self, ui: &mut egui::Ui) {
@@ -4005,6 +4884,7 @@ impl App {
     }
 
     fn sewing_pane(&mut self, ui: &mut egui::Ui) {
+        let u = self.units;
         let shapes = self.selected_shapes();
         if shapes.is_empty() {
             if self.sel.is_empty() {
@@ -4033,12 +4913,12 @@ impl App {
         egui::Grid::new("line_grid").num_columns(2).show(ui, |ui| match s.line {
             LineKind::Running | LineKind::Triple => {
                 ui.label("Frequência (comprimento do ponto)");
-                ui.add(egui::DragValue::new(&mut s.run_pitch).range(0.5..=10.0).speed(0.05).suffix(" mm"));
+                ui.add(len_drag(&mut s.run_pitch, u).range(0.5..=10.0).speed(0.05));
                 ui.end_row();
             }
             LineKind::Satin => {
                 ui.label("Largura do zigue-zague");
-                ui.add(egui::DragValue::new(&mut s.satin_width).range(0.5..=12.0).speed(0.05).suffix(" mm"));
+                ui.add(len_drag(&mut s.satin_width, u).range(0.5..=12.0).speed(0.05));
                 ui.end_row();
                 ui.label("Densidade");
                 ui.add(egui::DragValue::new(&mut s.satin_density).range(1.0..=10.0).speed(0.05).suffix(" linhas/mm"));
@@ -4060,7 +4940,7 @@ impl App {
                 ui.end_row();
                 if s.fill == FillKind::Tatami {
                     ui.label("Frequência (comprimento do ponto)");
-                    ui.add(egui::DragValue::new(&mut s.fill_stitch_len).range(1.0..=10.0).speed(0.05).suffix(" mm"));
+                    ui.add(len_drag(&mut s.fill_stitch_len, u).range(1.0..=10.0).speed(0.05));
                     ui.end_row();
                 }
             });
@@ -4142,7 +5022,7 @@ impl App {
             .on_hover_text("Ao costurar, este preenchimento pula as áreas cobertas pelos objetos fechados bordados depois dele (deixa 1 mm de sobra). O desenho da forma não muda.");
         egui::Grid::new("adv_grid").num_columns(2).show(ui, |ui| {
             ui.label("Compensação de puxada");
-            ui.add(egui::DragValue::new(&mut s.pull_comp).range(0.0..=2.0).speed(0.01).suffix(" mm"));
+            ui.add(len_drag(&mut s.pull_comp, u).range(0.0..=2.0).speed(0.01));
             ui.end_row();
         });
         // one undo step per burst of edits (a drag on a value counts as one)
@@ -4166,6 +5046,7 @@ impl App {
 
     /// The measures of one selected rectangle or arc, editable after drawing.
     fn measures_editor(&mut self, ui: &mut egui::Ui) {
+        let u = self.units;
         let [i] = self.sel[..] else { return };
         let Some(Body::Shape(sh)) = self.items.get(i).map(|x| &x.body) else { return };
         let Some(old) = sh.live_param() else { return };
@@ -4176,7 +5057,7 @@ impl App {
             Prim::RoundRect { r, .. } => {
                 ui.horizontal(|ui| {
                     ui.label("Raio dos cantos");
-                    ui.add(egui::DragValue::new(r).range(0.0..=max_r).speed(0.1).suffix(" mm")).on_hover_text("0 = cantos retos; o maior valor deixa os lados curtos redondos");
+                    ui.add(len_drag(r, u).range(0.0..=max_r).speed(0.1)).on_hover_text("0 = cantos retos; o maior valor deixa os lados curtos redondos");
                 });
             }
             Prim::Arc { start, end, kind, .. } => {
@@ -4209,6 +5090,7 @@ impl App {
     }
 
     fn geometry_editor(&mut self, ui: &mut egui::Ui) {
+        let u = self.units;
         let b = self.sel_bbox();
         if !b.is_valid() {
             return;
@@ -4218,14 +5100,14 @@ impl App {
         let mut ch = false;
         egui::Grid::new("geo").num_columns(4).show(ui, |ui| {
             ui.label("L");
-            ch |= ui.add(egui::DragValue::new(&mut w).range(1.0..=1000.0).speed(0.2).suffix(" mm")).changed();
+            ch |= ui.add(len_drag(&mut w, u).range(1.0..=1000.0).speed(0.2)).changed();
             ui.label("A");
-            ch |= ui.add(egui::DragValue::new(&mut h).range(1.0..=1000.0).speed(0.2).suffix(" mm")).changed();
+            ch |= ui.add(len_drag(&mut h, u).range(1.0..=1000.0).speed(0.2)).changed();
             ui.end_row();
             ui.label("X");
-            ch |= ui.add(egui::DragValue::new(&mut cx).speed(0.2).suffix(" mm")).changed();
+            ch |= ui.add(len_drag(&mut cx, u).speed(0.2)).changed();
             ui.label("Y");
-            ch |= ui.add(egui::DragValue::new(&mut cy).speed(0.2).suffix(" mm")).changed();
+            ch |= ui.add(len_drag(&mut cy, u).speed(0.2)).changed();
             ui.end_row();
         });
         // keep the proportions: the value that changed sets the other
@@ -4280,6 +5162,7 @@ impl App {
     }
 
     fn text_pane(&mut self, ui: &mut egui::Ui) {
+        let u = self.units;
         ui.label("Texto (Enter = nova linha):");
         ui.add(egui::TextEdit::multiline(&mut self.text).desired_rows(3).desired_width(f32::INFINITY));
         ui.add_space(4.0);
@@ -4296,10 +5179,10 @@ impl App {
         }
         egui::Grid::new("txt").num_columns(2).show(ui, |ui| {
             ui.label("Altura das letras");
-            ui.add(egui::DragValue::new(&mut self.text_size).range(3.0..=150.0).speed(0.1).suffix(" mm"));
+            ui.add(len_drag(&mut self.text_size, u).range(3.0..=150.0).speed(0.1));
             ui.end_row();
             ui.label("Espaçamento");
-            ui.add(egui::DragValue::new(&mut self.text_spacing).range(-5.0..=30.0).speed(0.05).suffix(" mm"));
+            ui.add(len_drag(&mut self.text_spacing, u).range(-5.0..=30.0).speed(0.05));
             ui.end_row();
         });
         ui.add_space(4.0);
@@ -4340,17 +5223,7 @@ impl App {
         if let Some(path) = self.files.ui(ctx) {
             match self.files.purpose {
                 Purpose::Import | Purpose::OpenProject => self.open_path(path),
-                Purpose::TemplateImage => match image::open(&path) {
-                    Ok(img) => {
-                        let rgba = img.to_rgba8();
-                        let aspect = rgba.height() as f64 / rgba.width().max(1) as f64;
-                        let tex = self.make_texture(&rgba, "template");
-                        let width_mm = (self.hoop.w * 0.9).min(self.hoop.h * 0.9 / aspect.max(0.01));
-                        self.template = Some(Template { tex, aspect, center: p(0.0, 0.0), width_mm, opacity: 0.5, visible: true });
-                        self.status = "Modelo de fundo aberto: desenhe por cima com as ferramentas".into();
-                    }
-                    Err(e) => self.status = format!("Erro na imagem: {e}"),
-                },
+                Purpose::TemplateImage => self.load_template(&path, false),
                 purpose => self.save_to(purpose, path),
             }
         }
@@ -4405,7 +5278,7 @@ impl App {
         } else if as_template {
             if let Some(t) = self.trace_dlg.take() {
                 let aspect = t.img.height() as f64 / t.img.width().max(1) as f64;
-                self.template = Some(Template { tex: t.tex, aspect, center: p(0.0, 0.0), width_mm: t.opts.width_mm, opacity: 0.5, visible: true });
+                self.template = Some(Template { tex: t.tex, aspect, center: p(0.0, 0.0), width_mm: t.opts.width_mm, opacity: 0.5, visible: true, above: false });
             }
         } else if close_trace {
             self.trace_dlg = None;
@@ -4450,6 +5323,21 @@ impl App {
         let ctx = ui.ctx().clone();
         let hover = resp.hover_pos();
         self.cursor_mm = hover.map(|h| self.s2w(rect, h));
+        if let Some(h) = hover {
+            let (in_top, in_left) = (h.y < rect.min.y + RULER_PX, h.x < rect.min.x + RULER_PX);
+            let guide = match &self.drag {
+                Drag::RulerGuide { vertical, .. } => Some(*vertical),
+                Drag::None if in_top != in_left => Some(in_left),
+                Drag::None => self.guide_at(rect, h).map(|g| g.0),
+                _ => None,
+            };
+            match guide {
+                Some(true) => ctx.set_cursor_icon(egui::CursorIcon::ResizeHorizontal),
+                Some(false) => ctx.set_cursor_icon(egui::CursorIcon::ResizeVertical),
+                None if self.tool == Tool::Measure => ctx.set_cursor_icon(egui::CursorIcon::Crosshair),
+                None => {}
+            }
+        }
 
         if let Some(h) = hover {
             let (scroll, zd) = ctx.input(|i| (i.smooth_scroll_delta.y, i.zoom_delta()));
@@ -4723,7 +5611,35 @@ impl App {
         let cur_s = resp.interact_pointer_pos().or(resp.hover_pos());
         let cur = cur_s.map(|s| self.s2w(rect, s));
 
+        // a guide line: pulled from a ruler, or grabbed to move it
+        if resp.drag_started_by(egui::PointerButton::Primary) {
+            if let Some(d) = press.and_then(|ps| self.guide_grab(rect, ps)) {
+                self.drag = d;
+            }
+        }
+        let guide_drag = matches!(self.drag, Drag::RulerGuide { .. });
+        if !guide_drag {
+            self.tool_input(rect, resp, mods, add, press, cur_s, cur);
+        }
+        if let (Drag::RulerGuide { vertical, remove, .. }, Some(s)) = (&mut self.drag, cur_s) {
+            *remove = if *vertical { s.x < rect.min.x + RULER_PX } else { s.y < rect.min.y + RULER_PX };
+        }
+        self.drag_input(ctx, resp, mods, add, cur);
+    }
+
+    /// What pressing, clicking or starting a drag on the canvas does with the current tool.
+    #[allow(clippy::too_many_arguments)]
+    fn tool_input(&mut self, rect: Rect, resp: &egui::Response, mods: egui::Modifiers, add: bool, press: Option<Pos2>, cur_s: Option<Pos2>, cur: Option<P>) {
         match self.tool {
+            Tool::Measure => {
+                if resp.drag_started_by(egui::PointerButton::Primary) {
+                    if let Some(ps) = press {
+                        let q = self.measure_point(rect, self.s2w(rect, ps));
+                        self.measure = None;
+                        self.drag = Drag::Measure { start: q, cur: q };
+                    }
+                }
+            }
             Tool::Select => {
                 if resp.double_clicked() {
                     if let Some(i) = cur.and_then(|q| self.hit_item(q)) {
@@ -4896,9 +5812,17 @@ impl App {
             }
             Tool::Pan => {}
         }
+    }
 
+    /// Following and finishing a drag on the canvas.
+    fn drag_input(&mut self, ctx: &egui::Context, resp: &egui::Response, mods: egui::Modifiers, add: bool, cur: Option<P>) {
         if resp.dragged() {
             if let Some(q) = cur {
+                // a measured end sticks to outline points near the pointer
+                let q = match (&self.drag, self.canvas_rect) {
+                    (Drag::Measure { .. }, Some(rect)) if !mods.shift => self.measure_point(rect, q),
+                    _ => q,
+                };
                 self.drag_update(q, mods);
             }
         }
@@ -4912,6 +5836,71 @@ impl App {
         if resp.drag_stopped() {
             self.drag_end(add, copy_now);
             self.copy_hint = false;
+        }
+    }
+
+    /// A guide-line drag starting at screen point `ps`: a new line pulled from
+    /// a ruler, or an existing one under the pointer (selection handles win).
+    fn guide_grab(&self, rect: Rect, ps: Pos2) -> Option<Drag> {
+        let in_top = ps.y < rect.min.y + RULER_PX;
+        let in_left = ps.x < rect.min.x + RULER_PX;
+        if in_top && in_left {
+            return None;
+        }
+        let q = self.s2w(rect, ps);
+        if in_top {
+            return Some(Drag::RulerGuide { vertical: false, idx: None, pos: q.y, remove: true });
+        }
+        if in_left {
+            return Some(Drag::RulerGuide { vertical: true, idx: None, pos: q.x, remove: true });
+        }
+        let (vertical, idx) = self.guide_at(rect, ps)?;
+        if self.tool == Tool::Select {
+            let b = self.sel_bbox();
+            if b.is_valid() && self.handles(rect, &b).iter().any(|h| h.distance(ps) < 7.0) {
+                return None;
+            }
+        }
+        let pos = if vertical { self.guides.x[idx] } else { self.guides.y[idx] };
+        Some(Drag::RulerGuide { vertical, idx: Some(idx), pos, remove: false })
+    }
+
+    /// The guide line under screen point `ps` (vertical?, index).
+    fn guide_at(&self, rect: Rect, ps: Pos2) -> Option<(bool, usize)> {
+        // only the Select tool moves guides: drawing tools start on them (they snap there)
+        if !self.show_guides || self.tool != Tool::Select {
+            return None;
+        }
+        let near = |d: f32| d.abs() <= GUIDE_GRAB_PX;
+        let v = self.guides.x.iter().position(|&x| near(self.w2s(rect, p(x, 0.0)).x - ps.x)).map(|i| (true, i));
+        v.or_else(|| self.guides.y.iter().position(|&y| near(self.w2s(rect, p(0.0, y)).y - ps.y)).map(|i| (false, i)))
+    }
+
+    fn drop_guide(&mut self, vertical: bool, idx: Option<usize>, pos: f64, remove: bool) {
+        let list = if vertical { &mut self.guides.x } else { &mut self.guides.y };
+        match (idx, remove) {
+            (Some(i), true) => {
+                if i < list.len() {
+                    list.remove(i);
+                }
+                self.status = "Linha-guia apagada".into();
+            }
+            (None, true) => {}
+            (Some(i), false) => {
+                if let Some(v) = list.get_mut(i) {
+                    *v = pos;
+                }
+                self.status = format!("Linha-guia em {}", self.units.fmt(pos));
+            }
+            (None, false) => {
+                if list.len() >= 100 {
+                    self.status = "Limite de 100 linhas-guia".into();
+                    return;
+                }
+                list.push(pos);
+                self.show_guides = true;
+                self.status = format!("Linha-guia {} em {}: os objetos encostam nela; arraste-a de volta para a régua para apagar", if vertical { "vertical" } else { "horizontal" }, self.units.fmt(pos));
+            }
         }
     }
 
@@ -4961,7 +5950,7 @@ impl App {
             }
             let orig: Vec<(usize, Item)> = self.sel.iter().map(|&i| (i, self.items[i].clone())).collect();
             self.checkpoint();
-            self.drag = Drag::Move { start: pw, orig, bmin: self.sel_bbox().min };
+            self.drag = Drag::Move { start: pw, orig, bbox: self.sel_bbox() };
             return;
         }
         let on_template = self.template.as_ref().map_or(false, |t| {
@@ -4980,10 +5969,30 @@ impl App {
     fn drag_update(&mut self, q: P, mods: egui::Modifiers) {
         let snap = self.snap;
         let g = self.grid_mm / 2.0;
-        let snapf = |q: P| if snap { p((q.x / g).round() * g, (q.y / g).round() * g) } else { q };
+        let gsnap = self.guide_snap();
+        let snapf = |q: P| measure::snap_point(q, snap.then_some(g), gsnap.as_ref());
+        let units = self.units;
         let mut status = None;
         match &mut self.drag {
-            Drag::Move { start, orig, bmin } => {
+            Drag::RulerGuide { vertical, pos, .. } => {
+                let v = if *vertical { q.x } else { q.y };
+                *pos = if snap { (v / g).round() * g } else { (v * 10.0).round() / 10.0 };
+                status = Some(format!("Linha-guia {} em {} — solte sobre a régua para apagá-la", if *vertical { "vertical" } else { "horizontal" }, units.fmt(*pos)));
+            }
+            Drag::Measure { start, cur: c } => {
+                let mut q = q;
+                if mods.shift {
+                    let d = q - *start;
+                    let step = ANGLE_SNAP.to_radians();
+                    let a = (d.y.atan2(d.x) / step).round() * step;
+                    q = *start + p(a.cos(), a.sin()) * d.len();
+                }
+                *c = q;
+                let (d, a) = measure::measure(*start, q);
+                status = Some(format!("Medida: {} a {:.1}°{}", units.fmt(d), a, if mods.shift { "" } else { " — Shift: de 15 em 15°" }));
+            }
+            Drag::Move { start, orig, bbox } => {
+                let bmin = &bbox.min;
                 let mut d = q - *start;
                 // Shift: only across or only up/down, whichever is bigger
                 if mods.shift {
@@ -4996,8 +6005,28 @@ impl App {
                     }
                 }
                 if snap {
-                    let s = snapf(*bmin + d) - *bmin;
+                    let gs = p((bmin.x + d.x) / g, (bmin.y + d.y) / g);
+                    let s = p(gs.x.round() * g, gs.y.round() * g) - *bmin;
                     d = p(if d.x == 0.0 { 0.0 } else { s.x }, if d.y == 0.0 { 0.0 } else { s.y });
+                }
+                // an edge or the middle of the selection touches a nearby guide line
+                if let Some((gl, tol)) = &gsnap {
+                    let mut hit = false;
+                    if !(mods.shift && d.x == 0.0) {
+                        if let Some(s) = measure::snap_span(bbox.min.x + d.x, bbox.max.x + d.x, &gl.x, *tol) {
+                            d.x += s;
+                            hit = true;
+                        }
+                    }
+                    if !(mods.shift && d.y == 0.0) {
+                        if let Some(s) = measure::snap_span(bbox.min.y + d.y, bbox.max.y + d.y, &gl.y, *tol) {
+                            d.y += s;
+                            hit = true;
+                        }
+                    }
+                    if hit && status.is_none() {
+                        status = Some("Encostado na linha-guia".to_string());
+                    }
                 }
                 let t = Affine::translate(d.x, d.y);
                 for (i, it) in orig.iter() {
@@ -5038,7 +6067,7 @@ impl App {
                     n.transform(&t);
                     self.items[*i] = n;
                 }
-                status = Some(format!("Tamanho {:.1} × {:.1} mm", b.w() * sx.abs(), b.h() * sy.abs()));
+                status = Some(format!("Tamanho {} × {}", units.num(b.w() * sx.abs()), units.fmt(b.h() * sy.abs())));
                 self.dirty = true;
             }
             Drag::Rotate { center, a0, orig } => {
@@ -5086,7 +6115,7 @@ impl App {
                         i.touch();
                     }
                 }
-                status = Some(format!("{} pontos: {:+.1}, {:+.1} mm", orig.len(), d.x, d.y));
+                status = Some(format!("{} pontos: {}{}, {}{}", orig.len(), if d.x >= 0.0 { "+" } else { "" }, units.num(d.x), if d.y >= 0.0 { "+" } else { "" }, units.fmt(d.y)));
                 self.dirty = true;
             }
             Drag::Template { start, orig } => {
@@ -5137,7 +6166,7 @@ impl App {
                     q = *start + p(s.copysign(if d.x == 0.0 { 1.0 } else { d.x }), s.copysign(if d.y == 0.0 { 1.0 } else { d.y }));
                 }
                 *c = q;
-                status = Some(format!("{:.1} × {:.1} mm{}", (q.x - start.x).abs(), (q.y - start.y).abs(), if mods.shift { " (Shift: lados iguais)" } else { " — Shift: lados iguais" }));
+                status = Some(format!("{} × {}{}", units.num((q.x - start.x).abs()), units.fmt((q.y - start.y).abs()), if mods.shift { " (Shift: lados iguais)" } else { " — Shift: lados iguais" }));
             }
             Drag::Pencil { pts } => {
                 if pts.last().map_or(true, |l| l.dist(q) > 0.15) {
@@ -5256,6 +6285,14 @@ impl App {
                 }
             }
             Drag::Pencil { pts } => self.finish_pencil(&pts),
+            Drag::RulerGuide { vertical, idx, pos, remove } => self.drop_guide(vertical, idx, pos, remove),
+            Drag::Measure { start, cur } => {
+                if start.dist(cur) > 1e-6 {
+                    self.measure = Some((start, cur));
+                    let (d, a) = measure::measure(start, cur);
+                    self.status = format!("Medida: {} a {:.1}° (Δx {}, Δy {}) — Esc apaga", self.units.fmt(d), a, self.units.num(cur.x - start.x), self.units.num(cur.y - start.y));
+                }
+            }
             Drag::Move { .. } | Drag::Scale { .. } | Drag::Rotate { .. } | Drag::Node { .. } => self.changed(),
             _ => {}
         }
@@ -5269,10 +6306,31 @@ impl App {
         let page = Rect::from_two_pos(self.w2s(rect, p(-hw, -hh)), self.w2s(rect, p(hw, hh)));
         painter.rect_filled(page.translate(egui::vec2(3.0, 3.0)), 0.0, th.shadow);
         painter.rect_filled(page, 0.0, th.fabric);
+        if self.show_grid && self.grid_lines {
+            // lines, every fifth stronger, clipped to the hoop
+            let g = self.grid_mm;
+            if g as f32 * z > 6.0 {
+                let mut k = 1;
+                while k as f64 * g <= hw.max(hh) + 1e-6 {
+                    let v = k as f64 * g;
+                    let col = if k % 5 == 0 { th.grid_major } else { th.grid_line };
+                    let st = Stroke::new(1.0, col);
+                    for sgn in [1.0, -1.0] {
+                        if v <= hw + 1e-6 {
+                            painter.line_segment([self.w2s(rect, p(sgn * v, -hh)), self.w2s(rect, p(sgn * v, hh))], st);
+                        }
+                        if v <= hh + 1e-6 {
+                            painter.line_segment([self.w2s(rect, p(-hw, sgn * v)), self.w2s(rect, p(hw, sgn * v))], st);
+                        }
+                    }
+                    k += 1;
+                }
+            }
+        }
         if self.show_grid {
             let g = self.grid_mm;
             let dot = th.grid;
-            if g as f32 * z > 6.0 {
+            if g as f32 * z > 6.0 && !self.grid_lines {
                 let mut x = 0.0;
                 while x <= hw + 1e-6 {
                     let mut y = 0.0;
@@ -5285,26 +6343,24 @@ impl App {
                     x += g;
                 }
             }
-            let axis = Stroke::new(1.0, th.axis);
+            // the centre lines of the hoop, stronger than the grid
+            let axis = Stroke::new(1.5, th.axis);
             painter.line_segment([self.w2s(rect, p(-hw, 0.0)), self.w2s(rect, p(hw, 0.0))], axis);
             painter.line_segment([self.w2s(rect, p(0.0, -hh)), self.w2s(rect, p(0.0, hh))], axis);
         }
         painter.rect_stroke(page, 0.0, Stroke::new(1.0, th.border), StrokeKind::Outside);
 
-        if let Some(t) = &self.template {
-            if t.visible {
-                let h = t.width_mm * t.aspect;
-                let r = Rect::from_two_pos(
-                    self.w2s(rect, p(t.center.x - t.width_mm / 2.0, t.center.y - h / 2.0)),
-                    self.w2s(rect, p(t.center.x + t.width_mm / 2.0, t.center.y + h / 2.0)),
-                );
-                let a = (t.opacity * 255.0) as u8;
-                painter.image(t.tex.id(), r, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::from_white_alpha(a));
-            }
+        let tpl_above = self.template.as_ref().is_some_and(|t| t.above);
+        if !tpl_above {
+            self.draw_template(painter, rect);
         }
 
         if self.show_stitches {
             self.draw_stitches(painter, rect);
+        }
+
+        if tpl_above {
+            self.draw_template(painter, rect);
         }
 
         for (i, it) in self.items.iter().enumerate() {
@@ -5490,7 +6546,7 @@ impl App {
                 painter.text(
                     self.w2s(rect, *cur) + egui::vec2(10.0, 10.0),
                     Align2::LEFT_TOP,
-                    format!("{:.1} × {:.1} mm", (cur.x - start.x).abs(), (cur.y - start.y).abs()),
+                    format!("{} × {}", self.units.num((cur.x - start.x).abs()), self.units.fmt((cur.y - start.y).abs())),
                     FontId::proportional(12.0),
                     th.ink,
                 );
@@ -5510,13 +6566,96 @@ impl App {
             }
         }
 
+        self.draw_guides(painter, rect);
+        self.draw_measure(painter, rect);
         self.draw_rulers(painter, rect);
+    }
+
+    /// The guide lines across the whole canvas, and the one being dragged.
+    fn draw_guides(&self, painter: &egui::Painter, rect: Rect) {
+        let col = Color32::from_rgb(0, 170, 220);
+        let moving = if let Drag::RulerGuide { vertical, idx, pos, remove } = &self.drag { Some((*vertical, *idx, *pos, *remove)) } else { None };
+        if self.show_guides {
+            for (vertical, list) in [(true, &self.guides.x), (false, &self.guides.y)] {
+                for (i, &v) in list.iter().enumerate() {
+                    if moving.is_some_and(|m| m.0 == vertical && m.1 == Some(i)) {
+                        continue;
+                    }
+                    self.guide_line(painter, rect, vertical, v, Stroke::new(1.0, col));
+                }
+            }
+        }
+        if let Some((vertical, _, pos, remove)) = moving {
+            let c = if remove { Color32::from_rgb(220, 60, 60) } else { col };
+            self.guide_line(painter, rect, vertical, pos, Stroke::new(1.5, c));
+            let at = self.w2s(rect, p(pos, pos));
+            let (anchor, tp) = if vertical { (Align2::LEFT_TOP, Pos2::new(at.x + 5.0, rect.min.y + RULER_PX + 4.0)) } else { (Align2::LEFT_BOTTOM, Pos2::new(rect.min.x + RULER_PX + 4.0, at.y - 3.0)) };
+            let label = if remove { "solte para apagar".to_string() } else { self.units.fmt(pos) };
+            painter.text(tp, anchor, label, FontId::proportional(11.0), c);
+        }
+    }
+
+    fn guide_line(&self, painter: &egui::Painter, rect: Rect, vertical: bool, v: f64, st: Stroke) {
+        if vertical {
+            let x = self.w2s(rect, p(v, 0.0)).x;
+            painter.line_segment([Pos2::new(x, rect.min.y), Pos2::new(x, rect.max.y)], st);
+        } else {
+            let y = self.w2s(rect, p(0.0, v)).y;
+            painter.line_segment([Pos2::new(rect.min.x, y), Pos2::new(rect.max.x, y)], st);
+        }
+    }
+
+    /// The measuring line with its length and angle.
+    fn draw_measure(&self, painter: &egui::Painter, rect: Rect) {
+        let line = match &self.drag {
+            Drag::Measure { start, cur } => Some((*start, *cur)),
+            _ if self.tool == Tool::Measure => self.measure,
+            _ => None,
+        };
+        let Some((a, b)) = line else { return };
+        let col = Color32::from_rgb(215, 40, 150);
+        let (sa, sb) = (self.w2s(rect, a), self.w2s(rect, b));
+        painter.line_segment([sa, sb], Stroke::new(3.0, Color32::from_black_alpha(70)));
+        painter.line_segment([sa, sb], Stroke::new(1.5, col));
+        // short bars across both ends
+        let dir = sb - sa;
+        if dir.length() > 1.0 {
+            let n = egui::vec2(-dir.y, dir.x).normalized() * 6.0;
+            for e in [sa, sb] {
+                painter.line_segment([e - n, e + n], Stroke::new(1.5, col));
+            }
+        }
+        let (d, ang) = measure::measure(a, b);
+        let u = self.units;
+        let text = format!("{}  ·  {:.1}°\nΔx {}  Δy {}", u.fmt(d), ang, u.num(b.x - a.x), u.fmt(b.y - a.y));
+        let galley = painter.layout_no_wrap(text, FontId::proportional(12.0), Color32::WHITE);
+        let at = sb + egui::vec2(12.0, 10.0);
+        let r = Rect::from_min_size(at, galley.size()).expand(4.0);
+        painter.rect_filled(r, 4.0, col);
+        painter.galley(at, galley, Color32::WHITE);
+    }
+
+    fn draw_template(&self, painter: &egui::Painter, rect: Rect) {
+        let Some(t) = &self.template else { return };
+        if !t.visible {
+            return;
+        }
+        let h = t.width_mm * t.aspect;
+        let r = Rect::from_two_pos(
+            self.w2s(rect, p(t.center.x - t.width_mm / 2.0, t.center.y - h / 2.0)),
+            self.w2s(rect, p(t.center.x + t.width_mm / 2.0, t.center.y + h / 2.0)),
+        );
+        let a = (t.opacity * 255.0) as u8;
+        painter.image(t.tex.id(), r, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::from_white_alpha(a));
     }
 
     fn draw_stitches(&self, painter: &egui::Painter, rect: Rect) {
         let limit = if self.sim_pos >= self.stream.len() as f64 { usize::MAX } else { self.sim_pos as usize };
-        // a sewn thread is about 0.4 mm wide
-        let tw = (0.4 * self.zoom).clamp(1.2, 9.0);
+        let tw_max = (22.5 * self.look.thread_mm as f32).max(1.2);
+        let tw = (self.look.thread_mm as f32 * self.zoom).clamp(1.2, tw_max);
+        let lv = self.look.light();
+        let light = egui::vec2(lv.x as f32, lv.y as f32);
+        let shine = self.look.shine as f32;
         let realistic = self.realistic;
         let flush = |line: &mut Vec<Pos2>, color: u8| {
             if line.len() >= 2 {
@@ -5525,7 +6664,7 @@ impl App {
                 if realistic {
                     let mut mesh = egui::Mesh::default();
                     for w in pts.windows(2) {
-                        thread_quad(&mut mesh, w[0], w[1], c, tw);
+                        thread_quad(&mut mesh, w[0], w[1], c, tw, light, shine);
                     }
                     painter.add(egui::Shape::mesh(mesh));
                 } else {
@@ -5572,6 +6711,31 @@ impl App {
             }
         }
         flush(&mut line, color);
+        if self.show_cuts {
+            let halo = Stroke::new(3.6, Color32::WHITE);
+            let ink = Stroke::new(1.4, Color32::from_rgb(30, 30, 40));
+            let mut drawn: Vec<Pos2> = Vec::new();
+            for &(idx, pt) in &self.cuts {
+                if idx >= limit {
+                    continue;
+                }
+                let sp = self.w2s(rect, pt);
+                if drawn.iter().any(|d| d.distance(sp) < 12.0) {
+                    continue;
+                }
+                drawn.push(sp);
+                let sc = render::scissors(p(sp.x as f64, sp.y as f64), 16.0);
+                let to_pos = |q: P| Pos2::new(q.x as f32, q.y as f32);
+                for st in [halo, ink] {
+                    for [a, b] in sc.lines {
+                        painter.line_segment([to_pos(a), to_pos(b)], st);
+                    }
+                    for (c, r) in sc.rings {
+                        painter.circle_stroke(to_pos(c), r as f32, st);
+                    }
+                }
+            }
+        }
         if limit != usize::MAX {
             if let Some(q) = last_drawn {
                 painter.circle_stroke(self.w2s(rect, q), 6.0, Stroke::new(2.0, Color32::from_rgb(230, 30, 30)));
@@ -5580,15 +6744,15 @@ impl App {
     }
 
     fn draw_rulers(&self, painter: &egui::Painter, rect: Rect) {
-        let t = 18.0;
+        let t = RULER_PX;
         let th = self.theme();
         let bg = th.ruler_bg;
         painter.rect_filled(Rect::from_min_max(rect.min, Pos2::new(rect.max.x, rect.min.y + t)), 0.0, bg);
         painter.rect_filled(Rect::from_min_max(rect.min, Pos2::new(rect.min.x + t, rect.max.y)), 0.0, bg);
         let ink = th.ruler_ink;
         let z = self.zoom as f64;
-        let step = [1.0, 2.0, 5.0, 10.0, 20.0, 50.0, 100.0].into_iter().find(|s| s * z >= 6.0).unwrap_or(100.0);
-        let label_every = [5.0, 10.0, 20.0, 50.0, 100.0, 200.0, 500.0].into_iter().find(|s| s * z >= 45.0).unwrap_or(500.0);
+        let u = self.units;
+        let (step, label_every) = u.ruler_steps(z);
         let is_major = |v: f64| ((v / label_every) - (v / label_every).round()).abs() < 1e-6;
         let w0 = self.s2w(rect, rect.min);
         let w1 = self.s2w(rect, rect.max);
@@ -5600,7 +6764,7 @@ impl App {
                 let len = if major { 10.0 } else { 4.0 };
                 painter.line_segment([Pos2::new(sx, rect.min.y + t - len), Pos2::new(sx, rect.min.y + t)], Stroke::new(1.0, ink));
                 if major {
-                    painter.text(Pos2::new(sx + 2.0, rect.min.y + 1.0), Align2::LEFT_TOP, format!("{}", x.round() as i64), FontId::proportional(9.5), ink);
+                    painter.text(Pos2::new(sx + 2.0, rect.min.y + 1.0), Align2::LEFT_TOP, u.ruler_label(x), FontId::proportional(9.5), ink);
                 }
             }
             x += step;
@@ -5613,13 +6777,29 @@ impl App {
                 let len = if major { 10.0 } else { 4.0 };
                 painter.line_segment([Pos2::new(rect.min.x + t - len, sy), Pos2::new(rect.min.x + t, sy)], Stroke::new(1.0, ink));
                 if major {
-                    painter.text(Pos2::new(rect.min.x + 1.0, sy + 1.0), Align2::LEFT_TOP, format!("{}", y.round() as i64), FontId::proportional(9.5), ink);
+                    painter.text(Pos2::new(rect.min.x + 1.0, sy + 1.0), Align2::LEFT_TOP, u.ruler_label(y), FontId::proportional(9.5), ink);
                 }
             }
             y += step;
         }
         painter.rect_filled(Rect::from_min_size(rect.min, egui::vec2(t, t)), 0.0, th.ruler_corner);
-        painter.text(rect.min + egui::vec2(2.0, 3.0), Align2::LEFT_TOP, "mm", FontId::proportional(9.0), ink);
+        painter.text(rect.min + egui::vec2(2.0, 3.0), Align2::LEFT_TOP, u.key(), FontId::proportional(9.0), ink);
+        // where the guide lines are, marked on the rulers
+        if self.show_guides {
+            let gc = Color32::from_rgb(0, 170, 220);
+            for &x in &self.guides.x {
+                let sx = self.w2s(rect, p(x, 0.0)).x;
+                if sx > rect.min.x + t {
+                    painter.add(egui::Shape::convex_polygon(vec![Pos2::new(sx - 4.0, rect.min.y + t - 6.0), Pos2::new(sx + 4.0, rect.min.y + t - 6.0), Pos2::new(sx, rect.min.y + t)], gc, Stroke::NONE));
+                }
+            }
+            for &y in &self.guides.y {
+                let sy = self.w2s(rect, p(0.0, y)).y;
+                if sy > rect.min.y + t {
+                    painter.add(egui::Shape::convex_polygon(vec![Pos2::new(rect.min.x + t - 6.0, sy - 4.0), Pos2::new(rect.min.x + t - 6.0, sy + 4.0), Pos2::new(rect.min.x + t, sy)], gc, Stroke::NONE));
+                }
+            }
+        }
         if let Some(c) = self.cursor_mm {
             let s = self.w2s(rect, c);
             painter.line_segment([Pos2::new(s.x, rect.min.y), Pos2::new(s.x, rect.min.y + t)], Stroke::new(1.0, Color32::RED));
@@ -5638,11 +6818,11 @@ fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
     Color32::from_rgb(f(a.r(), b.r()), f(a.g(), b.g()), f(a.b(), b.b()))
 }
 
-/// One stitch drawn as a lit, rounded thread: a soft shadow on the fabric,
-/// dark edges, a sheen along its middle that is brightest where the thread
-/// lies across the light (from the top left), and slightly darker ends where
-/// it dives into the needle hole.
-fn thread_quad(mesh: &mut egui::Mesh, a: Pos2, b: Pos2, c: Color32, tw: f32) {
+/// One stitch drawn as a lit, rounded thread: a soft shadow on the fabric
+/// opposite the light, dark edges, a sheen along its middle that is brightest
+/// where the thread lies across the light, and slightly darker ends where it
+/// dives into the needle hole.
+fn thread_quad(mesh: &mut egui::Mesh, a: Pos2, b: Pos2, c: Color32, tw: f32, light: Vec2, shine: f32) {
     let d = b - a;
     let len = d.length();
     if len < 0.05 {
@@ -5650,12 +6830,11 @@ fn thread_quad(mesh: &mut egui::Mesh, a: Pos2, b: Pos2, c: Color32, tw: f32) {
     }
     let dir = d / len;
     let nrm = egui::vec2(-dir.y, dir.x);
-    // light from the top left; a thread lying across it shines the most
-    let light = egui::vec2(-0.7071, -0.7071);
+    // a thread lying across the light shines the most
     let across = 1.0 - (dir.x * light.x + dir.y * light.y).abs();
     let body = shade(c, 0.80 + 0.22 * across);
     let edge = shade(c, 0.42);
-    let hi = mix(body, Color32::WHITE, 0.12 + 0.30 * across);
+    let hi = mix(body, Color32::WHITE, ((0.12 + 0.30 * across) * shine).clamp(0.0, 0.95));
     let tip = shade(c, 0.62);
     // ends pulled in a little, so stitches read as separate threads
     let inset = (tw * 0.22).min(len * 0.2);
@@ -5663,8 +6842,8 @@ fn thread_quad(mesh: &mut egui::Mesh, a: Pos2, b: Pos2, c: Color32, tw: f32) {
     let b = b - dir * inset;
     let h = nrm * (tw * 0.5);
 
-    // shadow
-    let o = egui::vec2(0.35, 0.55) * (tw * 0.45);
+    // shadow opposite the light
+    let o = -light * (0.65 * tw * 0.45);
     let sh = Color32::from_black_alpha(60);
     let base = mesh.vertices.len() as u32;
     let ext = dir * (tw * 0.15);
@@ -5676,11 +6855,12 @@ fn thread_quad(mesh: &mut egui::Mesh, a: Pos2, b: Pos2, c: Color32, tw: f32) {
 
     // thread: three lanes across (edge, sheen, edge) at the ends and middle
     let m = a.lerp(b, 0.5);
+    let sheen = h * (0.3 * nrm.dot(light));
     let base = mesh.vertices.len() as u32;
     for (q, mid) in [(a, false), (m, true), (b, false)] {
         mesh.colored_vertex(q - h, edge);
-        // the sheen sits a little towards the light
-        mesh.colored_vertex(q - h * 0.25, if mid { hi } else { tip });
+        // the sheen sits towards the light regardless of stitch direction
+        mesh.colored_vertex(q + sheen, if mid { hi } else { tip });
         mesh.colored_vertex(q + h, edge);
     }
     for s in 0..2u32 {
@@ -5691,7 +6871,6 @@ fn thread_quad(mesh: &mut egui::Mesh, a: Pos2, b: Pos2, c: Color32, tw: f32) {
             mesh.add_triangle(r0 + l, r1 + l + 1, r1 + l);
         }
     }
-    let _ = body;
 }
 
 fn same_sew(a: &Sewing, b: &Sewing) -> bool {

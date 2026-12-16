@@ -37,13 +37,33 @@ objeto por objeto e exporta arquivos **PES** para máquinas de bordar.
     linhas paralelas, cópias espelhada, em linha, em grade e em círculo, e
     padrão floral (com prévia tracejada);
   - furo: o preenchimento pula o que está bordado por cima, sem mudar o desenho.
-- **Simulador de pontos**, ordem de costura, bastidor, desfazer/refazer.
+- **Régua, guias e medidas** (aba Exibir)
+  - linhas-guia: arraste da régua para criar e de volta para a régua para
+    apagar; os objetos e os pontos desenhados encostam nelas, e elas ficam
+    salvas no projeto;
+  - grade em pontos ou em linhas, com os eixos do centro do bastidor marcados;
+  - **Medir**: distância, ângulo, Δx e Δy entre dois pontos (as pontas
+    encostam nos pontos dos contornos);
+  - medidas em milímetros ou polegadas, em toda a tela;
+  - **Calibrar tela**: meça uma barra com uma régua de verdade para o zoom 1:1
+    mostrar o tamanho real;
+  - **Janela de referência**: o desenho inteiro pequeno, com a área visível;
+    clique ou arraste nela para ir a outra parte;
+  - **Visual**: ajustes do visual realista (espessura da linha, brilho e
+    direção da luz), cortes de linha com ícone de tesoura separados dos
+    saltos, e imagem de fundo por baixo ou por cima do bordado.
+- **Ordem de costura**
+  - arraste os objetos direto na lista para reordenar;
+  - vista **Por cor** para arrastar cores inteiras de uma vez (a ordem dentro
+    de cada cor é mantida).
+- **Simulador de pontos**, bastidor, desfazer/refazer.
 - **Exporta** PES (com bloco PEC) e salva o projeto em `.bordado` para continuar depois.
 
 - **Assistente de IA**: escreva um pedido dentro do programa e escolha o agente
   (Claude Code, Codex ou um comando seu); ele desenha na janela, ao vivo.
 - **Configurações** (Arquivo → Configurações): tema, bastidor padrão, agente de
-  IA e as linhas de comando de cada agente.
+  IA e as linhas de comando de cada agente. As unidades e a calibração da tela
+  (aba Exibir) também ficam guardadas.
 
 Os valores padrão de costura são os usuais para um tecido médio: ponto corrido
 de 2 mm, cetim de 2 mm com 4,5 linhas/mm, preenchimento de 4,5 linhas/mm com
@@ -165,6 +185,8 @@ perguntar com a ferramenta `conexao`. Para abrir já permitindo só daquela vez:
 | Ferramenta Orientação: arrastar atravessando o objeto | Linha de orientação manual (Shift: de 15 em 15°). Não aceita linha cruzando outra ou quase em cima dela |
 | Ferramenta Orientação: clicar numa linha | Seleciona a linha: Delete apaga só ela, arrastar uma ponta muda o ângulo, Esc desmarca (botão direito sobre a linha também apaga) |
 | Ferramenta Faca: arrastar atravessando o objeto | Corta o objeto em pedaços (com seleção, só os selecionados; sem, tudo o que a linha cruzar). Shift: de 15 em 15° |
+| Arrastar da régua (em cima ou à esquerda) | Cria uma linha-guia; arrastá-la de volta para a régua apaga |
+| Ferramenta Medir: arrastar entre dois pontos | Mostra distância e ângulo (Shift: de 15 em 15°; Esc apaga a medida) |
 | Delete | Excluir objeto (ou nó, na edição de nós) |
 | Tab / Shift+Tab | Próximo / anterior objeto |
 | Enter | Terminar a linha/curva |
@@ -216,6 +238,7 @@ script para se encontrar nomes de outros programas ou marcas no pacote.
 | `src/agent_link.rs` | canal local entre o servidor MCP e a janela aberta |
 | `src/render.rs` | prévia em imagem, sem janela, com visual de linha real |
 | `src/geom.rs` | geometria básica |
+| `src/measure.rs` | unidades (mm e polegadas), encaixe nas linhas-guia e medidas |
 | `src/shapelib.rs`, `assets/formas/`, `build.rs` | biblioteca de formas prontas (embutida no programa) e a pasta de formas do usuário |
 | `tools/gerar_formas.py` | desenha as formas da biblioteca (rodar de novo recria os SVGs) |
 | `src/prims.rs` | formas com medidas editáveis (retângulo arredondado, arco/leque/corda) e suavização do lápis |

@@ -10,6 +10,7 @@ mod filedlg;
 mod geom;
 mod guided;
 mod mcp;
+mod measure;
 mod ops;
 mod pes;
 mod prims;

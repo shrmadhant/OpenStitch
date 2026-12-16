@@ -335,12 +335,31 @@ pub const HOOPS: [(&str, f64, f64); 8] = [
     ("272 × 408 mm", 272.0, 408.0),
 ];
 
+/// Guide lines pulled from the rulers (mm, from the hoop centre): `x` holds
+/// the vertical lines, `y` the horizontal ones.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct RulerGuides {
+    #[serde(default)]
+    pub x: Vec<f64>,
+    #[serde(default)]
+    pub y: Vec<f64>,
+}
+
+impl RulerGuides {
+    pub fn is_empty(&self) -> bool {
+        self.x.is_empty() && self.y.is_empty()
+    }
+}
+
 /// What a project file holds.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Project {
     pub format: String,
     pub hoop: Hoop,
     pub items: Vec<Item>,
+    /// projects saved before guides existed have none
+    #[serde(default, skip_serializing_if = "RulerGuides::is_empty")]
+    pub guias: RulerGuides,
 }
 
 impl Shape {

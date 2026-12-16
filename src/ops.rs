@@ -265,6 +265,98 @@ pub fn floral(items: &mut Vec<Item>, idx: &[usize], petals: usize, distance: f64
     Ok(new)
 }
 
+/// Take the objects `idx` out (keeping their relative sewing order, ignoring
+/// duplicates and out-of-range) and insert them together so the first one is at
+/// 0-based position `pos` (clamped). Returns their new indices ascending.
+pub fn place_at(items: &mut Vec<Item>, idx: &[usize], pos: usize) -> Vec<usize> {
+    let mut picked: Vec<usize> = idx.iter().copied().filter(|&i| i < items.len()).collect();
+    picked.sort_unstable();
+    picked.dedup();
+    if picked.is_empty() {
+        return Vec::new();
+    }
+    let mut moved = Vec::with_capacity(picked.len());
+    let mut rest = Vec::with_capacity(items.len() - picked.len());
+    let mut pk = 0;
+    for (i, it) in std::mem::take(items).into_iter().enumerate() {
+        if pk < picked.len() && picked[pk] == i {
+            moved.push(it);
+            pk += 1;
+        } else {
+            rest.push(it);
+        }
+    }
+    let at = pos.min(rest.len());
+    let n = moved.len();
+    let tail = rest.split_off(at);
+    *items = rest;
+    items.extend(moved);
+    items.extend(tail);
+    (at..at + n).collect()
+}
+
+/// Move `idx` to gap `slot` (0 = before first row, len = after last) counted
+/// before the move, like dragging rows in a list. Returns their new indices.
+pub fn move_to(items: &mut Vec<Item>, idx: &[usize], slot: usize) -> Vec<usize> {
+    let mut picked: Vec<usize> = idx.iter().copied().filter(|&i| i < items.len()).collect();
+    picked.sort_unstable();
+    picked.dedup();
+    let before = picked.iter().filter(|&&i| i < slot).count();
+    place_at(items, &picked, slot.saturating_sub(before))
+}
+
+/// Colours by first appearance (looking at every colour of each object),
+/// keeping only those that are the first colour of at least one object.
+pub fn color_order(items: &[Item]) -> Vec<u8> {
+    let mut all: Vec<u8> = Vec::new();
+    for it in items {
+        for c in it.colors() {
+            if !all.contains(&c) {
+                all.push(c);
+            }
+        }
+    }
+    let firsts: Vec<u8> = items.iter().filter_map(|it| it.colors().first().copied()).collect();
+    all.retain(|c| firsts.contains(c));
+    all
+}
+
+/// Stable sort by each object's first colour following `order` (unlisted
+/// colours come after in `color_order` order; colourless objects last).
+/// Returns None if already in that order; otherwise Some(n) with n = objects
+/// whose relative order flipped with an overlapping object of another colour.
+pub fn group_by_color(items: &mut Vec<Item>, order: &[u8]) -> Option<usize> {
+    let mut full: Vec<u8> = order.to_vec();
+    for c in color_order(items) {
+        if !full.contains(&c) {
+            full.push(c);
+        }
+    }
+    let firsts: Vec<Option<u8>> = items.iter().map(|it| it.colors().first().copied()).collect();
+    let key = |i: usize| firsts[i].and_then(|c| full.iter().position(|&o| o == c)).unwrap_or(usize::MAX);
+    let mut idx: Vec<usize> = (0..items.len()).collect();
+    idx.sort_by_key(|&i| key(i));
+    if idx.iter().enumerate().all(|(new_pos, &old_pos)| new_pos == old_pos) {
+        return None;
+    }
+    let bboxes: Vec<BBox> = items.iter().map(|it| it.bbox()).collect();
+    let mut flipped = vec![false; items.len()];
+    for a in 0..idx.len() {
+        let oi = idx[a];
+        for b in (a + 1)..idx.len() {
+            let oj = idx[b];
+            if oi > oj && firsts[oi] != firsts[oj] && bboxes[oi].intersects(&bboxes[oj]) {
+                flipped[oi] = true;
+                flipped[oj] = true;
+            }
+        }
+    }
+    let overlaps = flipped.into_iter().filter(|&x| x).count();
+    let mut slots: Vec<Option<Item>> = std::mem::take(items).into_iter().map(Some).collect();
+    *items = idx.into_iter().map(|i| slots[i].take().unwrap()).collect();
+    Some(overlaps)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -329,5 +421,88 @@ mod tests {
         assert_eq!((made, petal.len()), (vec![0], 1));
         let w = petal[0].bbox().w();
         assert!(w > 34.0 && w < 40.5, "{w}");
+    }
+
+    fn colored(name: &str, c: P, fill: u8, line_col: Option<u8>) -> Item {
+        let mut sew = Sewing { fill_color: fill, line: LineKind::None, ..Sewing::default() };
+        if let Some(lc) = line_col {
+            sew.line = LineKind::Running;
+            sew.line_color = lc;
+        }
+        Item::shape(name, Shape::new(vec![rect_path(c - p(5.0, 5.0), c + p(5.0, 5.0))], sew))
+    }
+
+    fn names(items: &[Item]) -> Vec<&str> {
+        items.iter().map(|i| i.name.as_str()).collect()
+    }
+
+    #[test]
+    fn reorder_and_group_by_color() {
+        let mk = || {
+            vec![
+                colored("A", p(0.0, 0.0), 5, None),
+                colored("B", p(20.0, 0.0), 2, None),
+                colored("C", p(40.0, 0.0), 37, None),
+                colored("D", p(60.0, 0.0), 13, None),
+            ]
+        };
+        // move_to down
+        let mut items = mk();
+        assert_eq!(move_to(&mut items, &[0], 3), vec![2]);
+        assert_eq!(names(&items), vec!["B", "C", "A", "D"]);
+        // move_to up
+        let mut items = mk();
+        assert_eq!(move_to(&mut items, &[3], 1), vec![1]);
+        assert_eq!(names(&items), vec!["A", "D", "B", "C"]);
+        // several non-adjacent objects keep their relative order
+        let mut items = mk();
+        assert_eq!(move_to(&mut items, &[3, 1, 1, 99], 0), vec![0, 1]);
+        assert_eq!(names(&items), vec!["B", "D", "A", "C"]);
+        let mut items = mk();
+        assert_eq!(move_to(&mut items, &[0, 2], 4), vec![2, 3]);
+        assert_eq!(names(&items), vec!["B", "D", "A", "C"]);
+        // dropping in its own place (gap right before or right after) leaves order unchanged
+        let mut items = mk();
+        assert_eq!(move_to(&mut items, &[1], 1), vec![1]);
+        assert_eq!(names(&items), vec!["A", "B", "C", "D"]);
+        assert_eq!(move_to(&mut items, &[1], 2), vec![1]);
+        assert_eq!(names(&items), vec!["A", "B", "C", "D"]);
+
+        // color_order ranks using all colours, keeping only first colours
+        let mix = vec![
+            colored("RB", p(0.0, 0.0), 5, Some(2)),
+            colored("G", p(20.0, 0.0), 37, None),
+            colored("B", p(40.0, 0.0), 2, None),
+        ];
+        assert_eq!(color_order(&mix), vec![5, 2, 37]);
+
+        // group_by_color: apart (0 flipped overlaps), keeps order inside each colour
+        let mut apart = vec![
+            colored("R1", p(0.0, 0.0), 5, None),
+            colored("B1", p(30.0, 0.0), 2, None),
+            colored("R2", p(60.0, 0.0), 5, None),
+            colored("B2", p(90.0, 0.0), 2, None),
+        ];
+        let ord = color_order(&apart);
+        assert_eq!(group_by_color(&mut apart, &ord), Some(0));
+        assert_eq!(names(&apart), vec!["R1", "R2", "B1", "B2"]);
+        // already grouped -> None and unchanged
+        assert_eq!(group_by_color(&mut apart, &ord), None);
+        assert_eq!(names(&apart), vec!["R1", "R2", "B1", "B2"]);
+        // explicit order honoured (blue first, then red), relative order kept inside each colour
+        assert_eq!(group_by_color(&mut apart, &[2, 5]), Some(0));
+        assert_eq!(names(&apart), vec!["B1", "B2", "R1", "R2"]);
+
+        // flipped overlaps counted accurately
+        let mut over = vec![
+            colored("R1", p(0.0, 0.0), 5, None),
+            colored("B1", p(2.0, 0.0), 2, None),
+            colored("R2", p(4.0, 0.0), 5, None),
+            colored("G1", p(80.0, 0.0), 37, None),
+        ];
+        let ord = color_order(&over);
+        // R2 moves ahead of B1, both overlap -> 2 objects involved (R1 and G1 did not flip)
+        assert_eq!(group_by_color(&mut over, &ord), Some(2));
+        assert_eq!(names(&over), vec!["R1", "R2", "B1", "G1"]);
     }
 }

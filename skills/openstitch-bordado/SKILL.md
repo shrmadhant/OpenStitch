@@ -26,12 +26,17 @@ description: Criar ou editar uma matriz de bordado no OpenStitch pelas ferrament
 4. **Costura**: escolha preenchimento e direção por peça (skill
    openstitch-direcao). Faixas de até 7 mm em cetim; áreas maiores em tatami.
 5. **Confira** com `previa` e corrija: buracos entre peças, peças fora do
-   lugar, cores trocadas, pontos atravessando a forma.
+   lugar, cores trocadas, pontos atravessando a forma. `medir` dá distâncias
+   e espaços entre objetos sem mudar nada; se a pessoa marcou linhas-guia
+   (`linhas_guia`), alinhe as peças a elas. Para copiar uma referência, use
+   `previa` com `imagem_fundo`; com `cortes: true` aparecem tesouras onde a
+   linha é cortada.
 6. **Acabamento**: `estatisticas`, ordem de costura e exportação (skill
    openstitch-cores-e-acabamento).
 
 ## Regras fixas
-- Milímetros; (0, 0) é o centro do bastidor; **y cresce para baixo**.
+- Milímetros sempre (mesmo que a pessoa veja polegadas na janela); (0, 0) é
+  o centro do bastidor; **y cresce para baixo**.
 - Objetos numerados a partir de 1 na ordem de costura; depois de excluir,
   liste de novo.
 - Detalhes preenchidos com menos de ~2 mm não bordam bem: use linha em cetim

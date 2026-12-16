@@ -160,10 +160,12 @@ de `adicionar_svg`.
 | `espelhar_objetos` | espelha | `objetos*`, `eixo` (horizontal/vertical) |
 | `excluir_objetos` | exclui | `objetos*` |
 | `agrupar` / `desagrupar` | grupos (movem juntos no editor) | `objetos*` |
-| `ordem_de_costura` | leva um objeto a uma posição, ou aplica uma ordem inteira | `objeto` + `posicao` ("primeiro", "ultimo" ou número), ou `ordem` |
-| `otimizar_ordem` | junta cores iguais para ter menos trocas | — |
+| `ordem_de_costura` | leva um ou vários objetos juntos a uma posição, ou aplica uma ordem inteira | `objeto` ou `objetos` + `posicao` ("primeiro", "ultimo" ou número), ou `ordem` |
+| `otimizar_ordem` | junta cores iguais para ter menos trocas (mantém a ordem dentro de cada cor e avisa sobreposições que viraram) | `cores` (lista opcional de códigos 1–64) |
 | `alinhar` | alinha objetos entre si | `objetos*`, `modo*` |
 | `centralizar` | leva ao centro do bastidor | `objetos` |
+| `medir` | mede sem mudar nada: distância e ângulo entre dois pontos, tamanho e bordas de 1 objeto, ou distância entre os centros e espaço (ou sobreposição) entre as bordas de 2 objetos | `de` + `ate` (`[x, y]`), ou `objetos` (1 ou 2) |
+| `linhas_guia` | linhas-guia do desenho (as da régua, onde os objetos encostam na janela); salvas no projeto, nunca bordadas | `acao` (listar, adicionar, remover, limpar), `verticais` (x), `horizontais` (y) |
 | `cortar_com_faca` | corta objetos em pedaços ao longo de uma linha que os atravessa (reta ou em zigue-zague) | `linha*` (`[x1, y1, x2, y2]` ou `[[x, y], ...]`), `objetos` |
 | `recortar_sobreposicao` | tira de cada objeto a área coberta pelas peças costuradas depois dele, deixando uma faixa por baixo | `objetos*`, `por`, `sobreposicao` (mm, padrão 1) |
 | `travar_objetos` | trava (ou destrava com `travar: false`) objetos: na janela não são escolhidos nem movidos, e `"todos"` os deixa de fora | `objetos*`, `travar` |
@@ -179,7 +181,7 @@ de `adicionar_svg`.
 | `padrao_floral` | uma pétala vira flor: cópias giradas em volta de um centro logo abaixo dela, unidas numa forma | `objetos*`, `petalas` (padrão 6), `distancia` (mm), `unir` (padrão true) |
 | `desfazer` | desfaz a última alteração | — |
 | `estatisticas` | pontos, cores, cortes, tamanho, tempo | — |
-| `previa` | imagem PNG do bordado | `realista`, `largura_px`, `area` (desenho/bastidor), `salvar_em`, `sobrescrever` |
+| `previa` | imagem PNG do bordado (com visual realista ajustável, cortes/saltos e imagem de fundo opcional para comparação) | `realista`, `largura_px`, `area` (desenho/bastidor), `espessura_linha_mm`, `brilho`, `luz_graus`, `cortes`, `saltos`, `imagem_fundo` (`caminho*`, `largura_mm`, `centro_x`, `centro_y`, `opacidade`, `por_cima`), `salvar_em`, `sobrescrever` |
 | `salvar_projeto` | grava o projeto editável (.bordado) | `caminho*`, `sobrescrever` |
 | `exportar_pes` | grava o PES para a máquina | `caminho*`, `sobrescrever` |
 

@@ -19,11 +19,15 @@ const MAX_POINTS: usize = 5000;
 const MAX_TEXT: usize = 500;
 const MAX_GUIDES: usize = 50;
 const MAX_UNDO: usize = 50;
+const MAX_RULER_GUIDES: usize = 100;
+const MAX_GUIDE_MM: f64 = 1000.0;
 
 pub struct Server {
     pub items: Vec<Item>,
     pub hoop: Hoop,
     pub name: String,
+    /// guide lines pulled from the rulers (kept with the project)
+    pub guides: RulerGuides,
     undo: Vec<Vec<Item>>,
     cache: stitch::Cache,
     /// the agent server's link to an open window (None inside the window itself)
@@ -118,7 +122,7 @@ impl Server {
 
     /// A server working on a given document (the window lends its own).
     pub fn with_doc(items: Vec<Item>, hoop: Hoop, name: String) -> Self {
-        Server { items, hoop, name, undo: Vec::new(), cache: stitch::Cache::default(), link: None, last_live: None }
+        Server { items, hoop, name, guides: RulerGuides::default(), undo: Vec::new(), cache: stitch::Cache::default(), link: None, last_live: None }
     }
 
     /// Give the document back.
@@ -192,7 +196,7 @@ impl Server {
             "agrupar" => self.t_group(a, true),
             "desagrupar" => self.t_group(a, false),
             "ordem_de_costura" => self.t_order(a),
-            "otimizar_ordem" => self.t_optimize(),
+            "otimizar_ordem" => self.t_optimize(a),
             "alinhar" => self.t_align(a),
             "centralizar" => self.t_center(a),
             "recortar_sobreposicao" => self.t_cut(a),
@@ -209,6 +213,8 @@ impl Server {
             "copiar_em_grade" => self.t_copy(a, "grade"),
             "copiar_em_circulo" => self.t_copy(a, "circulo"),
             "padrao_floral" => self.t_floral(a),
+            "linhas_guia" => self.t_guides(a),
+            "medir" => self.t_measure(a),
             "ajuda" => Ok(vec![text_content(GUIDE)]),
             "conexao" => Ok(vec![text_content(LIVE_ON)]),
             _ => Err(format!("ferramenta desconhecida: {name}")),
@@ -300,6 +306,7 @@ impl Server {
         }
         self.checkpoint();
         self.items.clear();
+        self.guides = RulerGuides::default();
         self.hoop = Hoop { w, h };
         self.name = string(a, "nome").unwrap_or_else(|| "Sem título".into());
         Ok(vec![text_content(format!(
@@ -319,6 +326,7 @@ impl Server {
         let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
         let name = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "importado".into());
         let mut hoop = None;
+        let mut guides = None;
         let new: Vec<Item> = match ext.as_str() {
             "pes" | "pec" => {
                 let l = pes::read_pes(&data)?;
@@ -355,6 +363,7 @@ impl Server {
             "bordado" | "json" => {
                 let p: Project = serde_json::from_slice(&data).map_err(|e| format!("projeto inválido: {e}"))?;
                 hoop = Some(p.hoop);
+                guides = Some(p.guias);
                 p.items
             }
             _ => return Err("tipo de arquivo não suportado (use .pes, .svg, .png, .jpg ou .bordado)".into()),
@@ -369,6 +378,7 @@ impl Server {
             if let Some(h) = hoop {
                 self.hoop = h;
             }
+            self.guides = guides.unwrap_or_default();
         }
         let mut new = new;
         for it in &mut new {
@@ -424,7 +434,10 @@ impl Server {
                 o
             })
             .collect();
-        let head = format!("Bastidor {} × {} mm; {} objeto(s), na ordem de costura.", self.hoop.w, self.hoop.h, self.items.len());
+        let mut head = format!("Bastidor {} × {} mm; {} objeto(s), na ordem de costura.", self.hoop.w, self.hoop.h, self.items.len());
+        if !self.guides.is_empty() {
+            head.push_str(&format!(" {}", self.guides_line()));
+        }
         Ok(vec![text_content(format!("{head}\n{}", serde_json::to_string_pretty(&list).unwrap_or_default()))])
     }
 
@@ -507,7 +520,7 @@ impl Server {
 
     fn t_save(&mut self, a: &Value) -> R {
         let path = out_path(a, "bordado")?;
-        let p = Project { format: "bordado-1".into(), hoop: self.hoop, items: self.items.clone() };
+        let p = Project { format: "bordado-1".into(), hoop: self.hoop, items: self.items.clone(), guias: self.guides.clone() };
         let data = serde_json::to_vec_pretty(&p).map_err(|e| e.to_string())?;
         std::fs::write(&path, data).map_err(|e| format!("não foi possível gravar {}: {e}", path.display()))?;
         Ok(vec![text_content(format!("Projeto salvo em {} (abre no OpenStitch para continuar editando).", path.display()))])
@@ -554,7 +567,51 @@ impl Server {
 
     fn t_preview(&mut self, a: &Value) -> R {
         let width = num(a, "largura_px")?.unwrap_or(800.0).clamp(200.0, 2000.0) as u32;
-        let realistic = boolean(a, "realista").unwrap_or(true);
+        let realistic = opt_bool(a, "realista")?.unwrap_or(true);
+        let thread_mm = num(a, "espessura_linha_mm")?.unwrap_or(render::THREAD_MM);
+        if !(render::THREAD_RANGE.0..=render::THREAD_RANGE.1).contains(&thread_mm) {
+            return Err(format!("'espessura_linha_mm' deve ficar entre {} e {} mm", render::THREAD_RANGE.0, render::THREAD_RANGE.1));
+        }
+        let shine_pct = num(a, "brilho")?.unwrap_or(100.0);
+        if !(0.0..=200.0).contains(&shine_pct) {
+            return Err("'brilho' deve ficar entre 0 e 200 (%)".into());
+        }
+        let light_deg = num(a, "luz_graus")?.unwrap_or(315.0);
+        let cuts = opt_bool(a, "cortes")?.unwrap_or(false);
+        let jumps = opt_bool(a, "saltos")?.unwrap_or(false);
+        let picture = match a.get("imagem_fundo") {
+            None | Some(Value::Null) => None,
+            Some(bg) if bg.is_object() => {
+                let raw_path = match bg.get("caminho") {
+                    Some(Value::String(s)) if !s.trim().is_empty() => s.trim().to_string(),
+                    Some(_) => return Err("'imagem_fundo.caminho' deve ser um texto com o caminho da imagem".into()),
+                    None => return Err("informe 'imagem_fundo.caminho' (caminho da imagem PNG ou JPG)".into()),
+                };
+                let path = resolve(&raw_path);
+                let data = std::fs::read(&path).map_err(|e| format!("não foi possível ler {}: {e}", path.display()))?;
+                let img = image::load_from_memory(&data)
+                    .map_err(|e| format!("não foi possível abrir a imagem {}: {e}", path.display()))?
+                    .to_rgba8();
+                if img.width() == 0 || img.height() == 0 {
+                    return Err("a imagem de fundo está vazia".into());
+                }
+                let aspect = img.height() as f64 / img.width() as f64;
+                let width_mm = match num(bg, "largura_mm")? {
+                    Some(w) if w <= 0.0 || w > 1000.0 => return Err("'imagem_fundo.largura_mm' deve ficar entre 0 e 1000 mm".into()),
+                    Some(w) => w,
+                    None => (self.hoop.w * 0.9).min(self.hoop.h * 0.9 / aspect.max(0.01)),
+                };
+                let cx = num(bg, "centro_x")?.unwrap_or(0.0);
+                let cy = num(bg, "centro_y")?.unwrap_or(0.0);
+                let opacity = num(bg, "opacidade")?.unwrap_or(0.5);
+                if !(0.05..=1.0).contains(&opacity) {
+                    return Err("'imagem_fundo.opacidade' deve ficar entre 0,05 e 1".into());
+                }
+                let above = opt_bool(bg, "por_cima")?.unwrap_or(false);
+                Some(render::Picture { img, center: p(cx, cy), width_mm, opacity, above })
+            }
+            Some(_) => return Err("'imagem_fundo' deve ser um objeto com 'caminho' e opções da imagem de fundo".into()),
+        };
         let runs = self.runs();
         let st = stitch::stats(&runs);
         let hoop_area = BBox { min: p(-self.hoop.w / 2.0 - 5.0, -self.hoop.h / 2.0 - 5.0), max: p(self.hoop.w / 2.0 + 5.0, self.hoop.h / 2.0 + 5.0) };
@@ -566,9 +623,17 @@ impl Server {
             }
             _ => hoop_area,
         };
-        let img = render::render(&runs, &render::View { area, width_px: width, realistic, hoop: Some((self.hoop.w, self.hoop.h)) });
+        let look = render::Look { thread_mm, shine: shine_pct / 100.0, light_deg }.clamped();
+        let img = render::render(
+            &runs,
+            &render::View { area, width_px: width, realistic, hoop: Some((self.hoop.w, self.hoop.h)), look, cuts, jumps, picture },
+        );
         let png = render::png(&img);
         let mut note = format!("Prévia {}×{} px: {} pontos, {} cor(es), {:.1} × {:.1} mm.", img.width(), img.height(), st.stitches, st.colors, st.bbox.w().max(0.0), st.bbox.h().max(0.0));
+        if cuts {
+            let n_cuts = render::cut_points(&stitch::to_stream(&runs)).len();
+            note.push_str(&format!(" Cortes marcados: {n_cuts}."));
+        }
         if string(a, "salvar_em").is_some() {
             let path = out_path_key(a, "salvar_em", "png")?;
             std::fs::write(&path, &png).map_err(|e| format!("não foi possível gravar {}: {e}", path.display()))?;
@@ -1356,41 +1421,61 @@ impl Server {
             self.items = order.iter().map(|&i| slots[i].take().unwrap()).collect();
             return Ok(vec![text_content("Nova ordem de costura aplicada.")]);
         }
-        let i = self.index(num(a, "objeto")?.ok_or("informe 'objeto' e 'posicao', ou 'ordem' com todos os números")? as u64)?;
+        let idx = if a.get("objetos").is_some_and(|v| !v.is_null()) {
+            self.targets(a, false)?
+        } else {
+            vec![self.index(num(a, "objeto")?.ok_or("informe 'objeto' (ou 'objetos') e 'posicao', ou 'ordem' com todos os números")? as u64)?]
+        };
         let n = self.items.len();
-        let to = match a.get("posicao") {
+        let pos = match a.get("posicao") {
             Some(Value::String(s)) if s == "primeiro" => 0,
-            Some(Value::String(s)) if s == "ultimo" => n - 1,
+            Some(Value::String(s)) if s == "ultimo" => n,
             Some(Value::Number(k)) => (k.as_u64().unwrap_or(1).clamp(1, n as u64) - 1) as usize,
             _ => return Err("'posicao' deve ser \"primeiro\", \"ultimo\" ou um número".into()),
         };
         self.checkpoint();
-        let it = self.items.remove(i);
-        self.items.insert(to, it);
-        Ok(vec![text_content(format!("O objeto agora é costurado na posição {} de {n}.", to + 1))])
+        let new = crate::ops::place_at(&mut self.items, &idx, pos);
+        if new.len() == 1 {
+            Ok(vec![text_content(format!("O objeto agora é costurado na posição {} de {n}.", new[0] + 1))])
+        } else {
+            Ok(vec![text_content(format!(
+                "{} objetos agora são costurados juntos nas posições {} a {} de {n}.",
+                new.len(),
+                new[0] + 1,
+                new[new.len() - 1] + 1
+            ))])
+        }
     }
 
-    fn t_optimize(&mut self) -> R {
-        self.checkpoint();
-        let mut order: Vec<u8> = Vec::new();
-        for it in &self.items {
-            for c in it.colors() {
-                if !order.contains(&c) {
-                    order.push(c);
+    fn t_optimize(&mut self, a: &Value) -> R {
+        let order: Vec<u8> = match a.get("cores") {
+            None | Some(Value::Null) => crate::ops::color_order(&self.items),
+            Some(Value::Array(list)) => {
+                let mut v = Vec::with_capacity(list.len());
+                for x in list {
+                    let Some(n) = x.as_u64().filter(|n| (1..=64).contains(n)) else {
+                        return Err(format!("código de cor inválido em 'cores' ({x}): use números da cartela de 1 a 64 (veja listar_linhas)"));
+                    };
+                    v.push(n as u8);
                 }
+                v
             }
-        }
+            Some(_) => return Err("'cores' deve ser uma lista de códigos de linha (1 a 64)".into()),
+        };
         let before = self.runs().len();
-        let key = |it: &Item| it.colors().first().and_then(|c| order.iter().position(|o| o == c)).unwrap_or(usize::MAX);
-        // stable: objects of one colour keep their relative order (back to front)
-        let mut idx: Vec<usize> = (0..self.items.len()).collect();
-        idx.sort_by_key(|i| key(&self.items[*i]));
-        let mut slots: Vec<Option<Item>> = std::mem::take(&mut self.items).into_iter().map(Some).collect();
-        self.items = idx.iter().map(|i| slots[*i].take().unwrap()).collect();
+        let prev = self.items.clone();
+        let Some(overlaps) = crate::ops::group_by_color(&mut self.items, &order) else {
+            return Ok(vec![text_content(format!("A ordem já estava agrupada por cor ({before} bloco(s) de cor); nada mudou."))]);
+        };
+        let after_items = std::mem::replace(&mut self.items, prev);
+        self.checkpoint();
+        self.items = after_items;
         let after = self.runs().len();
-        Ok(vec![text_content(format!(
-            "Ordem agrupada por cor: {before} → {after} blocos de cor. Confira na prévia se nada que deveria ficar na frente foi para trás."
-        ))])
+        let mut msg = format!("Ordem agrupada por cor: {before} → {after} blocos de cor (a ordem dentro de cada cor foi mantida).");
+        if overlaps > 0 {
+            msg.push_str(&format!(" Atenção: {overlaps} objeto(s) sobreposto(s) podem ter mudado de frente para trás; confira na prévia."));
+        }
+        Ok(vec![text_content(msg)])
     }
 
     fn t_align(&mut self, a: &Value) -> R {
@@ -1424,6 +1509,131 @@ impl Server {
         let c = b.center();
         self.transform(&idx, &Affine::translate(-c.x, -c.y));
         Ok(vec![text_content(format!("{} objeto(s) centralizado(s) no bastidor.", idx.len()))])
+    }
+
+    // ------------------------------------------------------------ rulers and measures
+
+    fn guides_line(&self) -> String {
+        if self.guides.is_empty() {
+            return "Nenhuma linha-guia.".into();
+        }
+        let list = |v: &[f64]| if v.is_empty() { "nenhuma".to_string() } else { v.iter().map(|x| format!("{}", (x * 100.0).round() / 100.0)).collect::<Vec<_>>().join(", ") };
+        format!("Linhas-guia: verticais em x = {}; horizontais em y = {} (mm).", list(&self.guides.x), list(&self.guides.y))
+    }
+
+    fn t_guides(&mut self, a: &Value) -> R {
+        let action = string(a, "acao").unwrap_or_else(|| "listar".into());
+        let read = |key: &str| -> Result<Vec<f64>, String> {
+            let bad = || format!("'{key}' deve ser um número ou uma lista de números (mm)");
+            match a.get(key) {
+                None | Some(Value::Null) => Ok(Vec::new()),
+                Some(Value::Number(n)) => Ok(vec![n.as_f64().filter(|v| v.is_finite()).ok_or_else(bad)?]),
+                Some(Value::Array(l)) => l.iter().map(|v| v.as_f64().filter(|v| v.is_finite()).ok_or_else(bad)).collect(),
+                _ => Err(bad()),
+            }
+        };
+        let (vx, vy) = (read("verticais")?, read("horizontais")?);
+        match action.as_str() {
+            "listar" => {}
+            "adicionar" => {
+                if vx.is_empty() && vy.is_empty() {
+                    return Err("informe 'verticais' (posições x) e/ou 'horizontais' (posições y), em mm a partir do centro do bastidor".into());
+                }
+                if vx.iter().chain(&vy).any(|v| v.abs() > MAX_GUIDE_MM) {
+                    return Err(format!("as linhas-guia ficam a no máximo {MAX_GUIDE_MM} mm do centro"));
+                }
+                let mut g = self.guides.clone();
+                for (list, new) in [(&mut g.x, &vx), (&mut g.y, &vy)] {
+                    for &v in new {
+                        let v = (v * 100.0).round() / 100.0;
+                        if !list.iter().any(|x| (x - v).abs() < 0.01) {
+                            list.push(v);
+                        }
+                    }
+                    list.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                }
+                if g.x.len() + g.y.len() > MAX_RULER_GUIDES {
+                    return Err(format!("limite de {MAX_RULER_GUIDES} linhas-guia por desenho"));
+                }
+                self.guides = g;
+            }
+            "remover" => {
+                let mut missing = Vec::new();
+                for (list, gone, axis) in [(&mut self.guides.x, &vx, "x"), (&mut self.guides.y, &vy, "y")] {
+                    for &v in gone {
+                        match list.iter().position(|x| (x - v).abs() <= 0.5) {
+                            Some(i) => {
+                                list.remove(i);
+                            }
+                            None => missing.push(format!("{axis} = {v}")),
+                        }
+                    }
+                }
+                if !missing.is_empty() {
+                    return Err(format!("não há linha-guia em {}. {}", missing.join(", "), self.guides_line()));
+                }
+            }
+            "limpar" => self.guides = RulerGuides::default(),
+            o => return Err(format!("ação \"{o}\" desconhecida: use listar, adicionar, remover ou limpar")),
+        }
+        Ok(vec![text_content(self.guides_line())])
+    }
+
+    fn t_measure(&mut self, a: &Value) -> R {
+        let point = |key: &str| -> Result<Option<P>, String> {
+            match a.get(key) {
+                None | Some(Value::Null) => Ok(None),
+                Some(Value::Array(l)) if l.len() == 2 => match (l[0].as_f64(), l[1].as_f64()) {
+                    (Some(x), Some(y)) if x.is_finite() && y.is_finite() => Ok(Some(p(x, y))),
+                    _ => Err(format!("'{key}' deve ser [x, y] em mm")),
+                },
+                _ => Err(format!("'{key}' deve ser [x, y] em mm")),
+            }
+        };
+        let line = |a: P, b: P| {
+            let (d, ang) = crate::measure::measure(a, b);
+            format!("{:.1} mm a {:.1}° (0° = para a direita, positivo no sentido do relógio); Δx {:+.1} mm, Δy {:+.1} mm", d, ang, b.x - a.x, b.y - a.y)
+        };
+        if a.get("objetos").is_some() {
+            let idx = self.targets(a, false)?;
+            let name = |i: usize| format!("{} ({})", i + 1, self.items[i].name);
+            return match idx.as_slice() {
+                [i] => {
+                    let b = self.items[*i].bbox();
+                    Ok(vec![text_content(format!(
+                        "Objeto {}: {:.1} × {:.1} mm, centro ({:.1}, {:.1}); bordas: esquerda {:.1}, direita {:.1}, topo {:.1}, base {:.1} mm.",
+                        name(*i),
+                        b.w(),
+                        b.h(),
+                        b.center().x,
+                        b.center().y,
+                        b.min.x,
+                        b.max.x,
+                        b.min.y,
+                        b.max.y
+                    ))])
+                }
+                [i, j] => {
+                    let (b1, b2) = (self.items[*i].bbox(), self.items[*j].bbox());
+                    let gap_x = (b2.min.x - b1.max.x).max(b1.min.x - b2.max.x);
+                    let gap_y = (b2.min.y - b1.max.y).max(b1.min.y - b2.max.y);
+                    let gap = |g: f64, axis: &str| if g >= 0.0 { format!("{g:.1} mm de espaço na {axis}") } else { format!("sobrepostos {:.1} mm na {axis}", -g) };
+                    Ok(vec![text_content(format!(
+                        "Do centro de {} ao centro de {}: {}.\nEntre as bordas: {}; {}.",
+                        name(*i),
+                        name(*j),
+                        line(b1.center(), b2.center()),
+                        gap(gap_x, "horizontal"),
+                        gap(gap_y, "vertical")
+                    ))])
+                }
+                _ => Err("informe 1 objeto (tamanho e bordas) ou 2 objetos (distância entre eles)".into()),
+            };
+        }
+        match (point("de")?, point("ate")?) {
+            (Some(a), Some(b)) => Ok(vec![text_content(format!("De ({:.1}, {:.1}) até ({:.1}, {:.1}): {}.", a.x, a.y, b.x, b.y, line(a, b)))]),
+            _ => Err("informe 'de' e 'ate' (pontos [x, y] em mm) ou 'objetos' (1 ou 2 números)".into()),
+        }
     }
 }
 
@@ -1620,6 +1830,14 @@ fn string(a: &Value, key: &str) -> Option<String> {
 
 fn boolean(a: &Value, key: &str) -> Option<bool> {
     a.get(key).and_then(|v| v.as_bool())
+}
+
+fn opt_bool(a: &Value, key: &str) -> Result<Option<bool>, String> {
+    match a.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(b)) => Ok(Some(*b)),
+        Some(_) => Err(format!("'{key}' deve ser verdadeiro ou falso (true/false)")),
+    }
 }
 
 fn round1(v: f64) -> f64 {
@@ -1883,12 +2101,47 @@ pub fn tools() -> Vec<Value> {
         tool("desagrupar", "Desfaz o grupo dos objetos.", schema(json!({"objetos": objetos()}), &["objetos"])),
         tool(
             "ordem_de_costura",
-            "Muda a ordem de costura: leva 'objeto' para 'posicao' (\"primeiro\", \"ultimo\" ou número), ou aplica 'ordem' com todos os números na nova ordem. Quem é costurado depois fica por cima.",
-            schema(json!({"objeto": {"type": "integer"}, "posicao": {"description": "\"primeiro\", \"ultimo\" ou número"}, "ordem": {"type": "array", "items": {"type": "integer"}}}), &[]),
+            "Muda a ordem de costura: leva 'objeto' (ou vários em 'objetos', juntos na ordem relativa) para 'posicao' (\"primeiro\", \"ultimo\" ou número a partir de 1 = lugar do primeiro), ou aplica 'ordem' com todos os números na nova ordem. Quem é costurado depois fica por cima.",
+            schema(
+                json!({
+                    "objeto": {"type": "integer"},
+                    "objetos": objetos(),
+                    "posicao": {"description": "\"primeiro\", \"ultimo\" ou número (posição do primeiro, a partir de 1)"},
+                    "ordem": {"type": "array", "items": {"type": "integer"}}
+                }),
+                &[],
+            ),
         ),
-        tool("otimizar_ordem", "Junta objetos da mesma cor para ter menos trocas de linha (pode mudar o que fica por cima; confira na prévia).", schema(json!({}), &[])),
+        tool(
+            "otimizar_ordem",
+            "Junta objetos da mesma cor para ter menos trocas de linha, mantendo a ordem dentro de cada cor. Com 'cores', segue a sequência de códigos informada (as demais vêm depois). Avisa se objetos sobrepostos mudaram de frente para trás; confira na prévia.",
+            schema(
+                json!({"cores": {"type": "array", "items": {"type": "integer", "minimum": 1, "maximum": 64}, "description": "Ordem opcional das cores (códigos da cartela, 1 a 64)."}}),
+                &[],
+            ),
+        ),
         tool("alinhar", "Alinha objetos entre si.", schema(json!({"objetos": objetos(), "modo": {"type": "string", "enum": ["esquerda", "direita", "topo", "base", "centro_horizontal", "centro_vertical"]}}), &["objetos", "modo"])),
         tool("centralizar", "Leva objetos (padrão: todos) para o centro do bastidor.", schema(json!({"objetos": objetos()}), &[])),
+        tool(
+            "medir",
+            "Mede sem mudar nada: com 'de' e 'ate', a distância e o ângulo entre dois pontos; com 1 objeto, seu tamanho, centro e bordas; com 2 objetos, a distância entre os centros e o espaço (ou a sobreposição) entre as bordas. Tudo em mm.",
+            schema(
+                json!({"de": {"type": "array", "description": "[x, y] em mm"}, "ate": {"type": "array", "description": "[x, y] em mm"}, "objetos": {"type": "array", "items": {"type": "integer"}, "description": "1 ou 2 números de listar_objetos."}}),
+                &[],
+            ),
+        ),
+        tool(
+            "linhas_guia",
+            "Linhas-guia do desenho (as que a pessoa puxa da régua; objetos arrastados encostam nelas). Ficam salvas no projeto e não são bordadas. 'acao': listar (padrão), adicionar, remover ou limpar. Posições em mm a partir do centro do bastidor.",
+            schema(
+                json!({
+                    "acao": {"type": "string", "enum": ["listar", "adicionar", "remover", "limpar"]},
+                    "verticais": {"description": "Posições x das linhas verticais: um número ou uma lista.", "anyOf": [{"type": "number"}, {"type": "array", "items": {"type": "number"}}]},
+                    "horizontais": {"description": "Posições y das linhas horizontais: um número ou uma lista.", "anyOf": [{"type": "number"}, {"type": "array", "items": {"type": "number"}}]}
+                }),
+                &[],
+            ),
+        ),
         tool(
             "cortar_com_faca",
             "Faca: corta objetos em pedaços ao longo de uma linha que os atravessa de um lado ao outro (comece e termine fora do objeto). Cada pedaço vira um objeto com a mesma costura, no lugar do original na ordem de costura. Linhas abertas também são cortadas onde a faca passa. Sem 'objetos', corta tudo o que a linha atravessar.",
@@ -1963,8 +2216,35 @@ pub fn tools() -> Vec<Value> {
         tool("estatisticas", "Pontos, cores na ordem, trocas de linha, cortes, tamanho, se cabe no bastidor e tempo estimado.", schema(json!({}), &[])),
         tool(
             "previa",
-            "Imagem PNG do bordado com o visual de linha real (ou linhas finas). Use para conferir o resultado e corrigir.",
-            schema(json!({"largura_px": {"type": "integer", "description": "200-2000 (padrão 800)"}, "realista": {"type": "boolean", "description": "padrão true"}, "area": {"type": "string", "enum": ["desenho", "bastidor"]}, "salvar_em": {"type": "string", "description": "Também grava o PNG neste arquivo."}, "sobrescrever": {"type": "boolean"}}), &[]),
+            "Imagem PNG do bordado com o visual de linha real (ou linhas finas). Pode ajustar espessura da linha, brilho e direção da luz, marcar cortes (tesouras) e saltos (linhas vermelhas), e sobrepor uma imagem de fundo para comparação (sem alterar o desenho).",
+            schema(
+                json!({
+                    "largura_px": {"type": "integer", "description": "200-2000 (padrão 800)"},
+                    "realista": {"type": "boolean", "description": "padrão true"},
+                    "area": {"type": "string", "enum": ["desenho", "bastidor"]},
+                    "espessura_linha_mm": {"type": "number", "description": "Espessura da linha no visual realista, mm (0,1-1,0; padrão 0,4)."},
+                    "brilho": {"type": "number", "description": "Brilho da linha no visual realista, em % (0-200; padrão 100)."},
+                    "luz_graus": {"type": "number", "description": "De onde vem a luz, em graus no sentido horário a partir do topo (0 = topo, 90 = direita, padrão 315 = cima-esquerda)."},
+                    "cortes": {"type": "boolean", "description": "Marca onde a linha é cortada com um ícone de tesoura (padrão false)."},
+                    "saltos": {"type": "boolean", "description": "Mostra os saltos do bastidor como linhas vermelhas finas (padrão false)."},
+                    "imagem_fundo": {
+                        "type": "object",
+                        "description": "Imagem de referência (PNG/JPG) só nesta prévia, para comparar com o bordado (não altera o desenho).",
+                        "properties": {
+                            "caminho": {"type": "string", "description": "Caminho do arquivo de imagem (obrigatório)."},
+                            "largura_mm": {"type": "number", "description": "Largura em mm (padrão: 90% do bastidor, limitado também pela altura)."},
+                            "centro_x": {"type": "number", "description": "Centro x em mm (padrão 0)."},
+                            "centro_y": {"type": "number", "description": "Centro y em mm (padrão 0)."},
+                            "opacidade": {"type": "number", "description": "Opacidade de 0,05 a 1 (padrão 0,5)."},
+                            "por_cima": {"type": "boolean", "description": "Desenha por cima dos pontos em vez de por baixo (padrão false)."}
+                        },
+                        "required": ["caminho"]
+                    },
+                    "salvar_em": {"type": "string", "description": "Também grava o PNG neste arquivo."},
+                    "sobrescrever": {"type": "boolean"}
+                }),
+                &[],
+            ),
         ),
         tool("salvar_projeto", "Grava o projeto (.bordado) para continuar editando no OpenStitch.", save(".bordado")),
         tool("exportar_pes", "Grava o bordado em PES para a máquina de bordar. Nunca substitui um arquivo existente sem sobrescrever=true.", save(".pes")),
@@ -1982,6 +2262,7 @@ GUIA DO OPENSTITCH PARA AGENTES
 Coordenadas
 - Tudo em milímetros. (0, 0) é o centro do bastidor; x cresce para a direita e y para BAIXO.
 - Bastidor padrão: 130 × 180 mm (x de -65 a 65, y de -90 a 90). Deixe ~5 mm de folga das bordas.
+- A pessoa pode ver polegadas na janela, mas as ferramentas usam sempre mm. medir dá distâncias e espaços entre objetos; linhas_guia mostra as guias que a pessoa marcou (alinhe as peças a elas quando fizer sentido).
 
 Como montar um desenho
 1. novo_desenho (escolha o bastidor).
@@ -1995,11 +2276,11 @@ Boas práticas de bordado
 - Tatami: densidade 4-5 linhas/mm; comprimento do ponto 3-4 mm. Para áreas muito grandes, 3,5-4 deixa o bordado mais macio.
 - Direção: \"automatica\" faz os pontos seguirem a forma (ótimo para pétalas, folhas, faixas curvas, letras). \"manual\" com linhas_orientacao dá controle total (ex.: nervuras de folha: linhas atravessando a folha de borda a borda, inclinadas como as nervuras). Formas vizinhas com direções diferentes ficam mais bonitas e realçam o relevo.
 - Sobreposição: deixe peças vizinhas se sobreporem ~1 mm (a de cima cobre a de baixo) para não aparecer o tecido entre elas.
-- Cores: cada troca de cor custa tempo. Use poucas cores (até ~8-10), e agrupe quando não mudar o que fica por cima (otimizar_ordem). Degradês: use 2-4 tons da cartela em peças sobrepostas (listar_linhas mostra os tons).
+- Cores e ordem: cada troca de cor custa tempo. Use poucas cores (até ~8-10); otimizar_ordem agrupa por cor (aceita 'cores' para escolher a sequência e mantém a ordem dentro de cada cor), e ordem_de_costura move um ou vários objetos juntos. Degradês: use 2-4 tons da cartela em peças sobrepostas (listar_linhas mostra os tons).
 - Contorno: um contorno em ponto corrido ou cetim estreito (1-1,5 mm) numa cor escura define bem as formas.
 - Costura de base: deixe ligada em preenchimentos (estabiliza o tecido).
 - Texto: maiúsculas com pelo menos 5-6 mm de altura.
-- Confira sempre com previa (veja se há buracos, peças fora do lugar, cores erradas) e com estatisticas (cabe no bastidor? quantos pontos? Até ~30-40 mil pontos é um bordado médio).
+- Confira sempre com previa (veja se há buracos, peças fora do lugar, cores erradas; use cortes/saltos para checar os cortes de linha e imagem_fundo para comparar com uma referência) e com estatisticas (cabe no bastidor? quantos pontos? Até ~30-40 mil pontos é um bordado médio).
 
 Arquivos
 - exportar_pes grava para a máquina; salvar_projeto grava o projeto editável (.bordado) que abre no OpenStitch.
@@ -2070,6 +2351,42 @@ mod tests {
         assert_eq!(back.runs.len(), 2);
         ok(&mut srv, 13, "desfazer", json!({}));
         assert_eq!(srv.items.len(), 1);
+    }
+
+    /// Etapa 11: guide lines are kept with the project; measuring changes nothing.
+    #[test]
+    fn guides_and_measures() {
+        let mut srv = Server::default();
+        let msg = ok(&mut srv, 1, "linhas_guia", json!({"acao": "adicionar", "verticais": [20, -20], "horizontais": 10}));
+        assert!(msg.contains("x = -20, 20") && msg.contains("y = 10"), "{msg}");
+        assert!(srv.call("linhas_guia", &json!({"acao": "adicionar", "verticais": 5000})).is_err());
+        ok(&mut srv, 2, "linhas_guia", json!({"acao": "remover", "verticais": 20.3}));
+        assert_eq!(srv.guides.x, vec![-20.0]);
+        assert!(srv.call("linhas_guia", &json!({"acao": "remover", "horizontais": 40})).is_err());
+        // saved and opened again with the project
+        ok(&mut srv, 3, "adicionar_forma", json!({"tipo": "quadrado", "largura": 10, "x": -20}));
+        ok(&mut srv, 4, "adicionar_forma", json!({"tipo": "quadrado", "largura": 10, "x": 20}));
+        assert!(ok(&mut srv, 5, "listar_objetos", json!({})).contains("Linhas-guia"));
+        let f = tmp("guias.bordado");
+        let _ = std::fs::remove_file(&f);
+        ok(&mut srv, 6, "salvar_projeto", json!({"caminho": f.to_string_lossy()}));
+        let mut other = Server::default();
+        ok(&mut other, 7, "abrir", json!({"caminho": f.to_string_lossy()}));
+        assert_eq!(other.guides, srv.guides);
+        ok(&mut other, 8, "novo_desenho", json!({}));
+        assert!(other.guides.is_empty());
+        // a project saved before guides existed still opens
+        let old: Project = serde_json::from_str(r#"{"format": "bordado-1", "hoop": {"w": 100, "h": 100}, "items": []}"#).unwrap();
+        assert!(old.guias.is_empty());
+        // measures
+        let m = ok(&mut srv, 9, "medir", json!({"de": [0, 0], "ate": [30, 40]}));
+        assert!(m.contains("50.0 mm") && m.contains("53.1°"), "{m}");
+        let m = ok(&mut srv, 10, "medir", json!({"objetos": [1, 2]}));
+        assert!(m.contains("40.0 mm") && m.contains("30.0 mm de espaço na horizontal") && m.contains("sobrepostos 10.0 mm na vertical"), "{m}");
+        assert!(ok(&mut srv, 11, "medir", json!({"objetos": [1]})).contains("10.0 × 10.0 mm"));
+        assert!(srv.call("medir", &json!({"de": [0, 0]})).is_err());
+        ok(&mut srv, 12, "linhas_guia", json!({"acao": "limpar"}));
+        assert!(srv.guides.is_empty());
     }
 
     /// Etapa 10: shapes from the library.
@@ -2261,7 +2578,19 @@ mod tests {
         let pv = call(&mut srv, 9, "previa", json!({"largura_px": 700}));
         let data = pv["content"][0]["data"].as_str().unwrap().to_string();
         let _ = std::fs::create_dir_all("shots");
-        let png = render::png(&render::render(&srv.runs(), &render::View { area: BBox { min: p(-45.0, -45.0), max: p(45.0, 50.0) }, width_px: 700, realistic: true, hoop: None }));
+        let png = render::png(&render::render(
+            &srv.runs(),
+            &render::View {
+                area: BBox { min: p(-45.0, -45.0), max: p(45.0, 50.0) },
+                width_px: 700,
+                realistic: true,
+                hoop: None,
+                look: render::Look::default(),
+                cuts: false,
+                jumps: false,
+                picture: None,
+            },
+        ));
         std::fs::write("shots/flor_mcp.png", png).unwrap();
         assert!(data.len() > 1000);
         let f = tmp("flor.pes");
@@ -2274,5 +2603,71 @@ mod tests {
         assert!(colors.len() >= 4, "colours: {colors:?}");
         let n: usize = back.runs.iter().map(|r| r.segs.iter().map(|s| s.len()).sum::<usize>()).sum();
         assert!(n > 3000, "only {n} stitches");
+    }
+
+    #[test]
+    fn order_and_look() {
+        let mut srv = Server::default();
+        // 1: red left, 2: blue overlapping red, 3: red right, 4: green far
+        ok(&mut srv, 1, "adicionar_forma", json!({"tipo": "retangulo", "largura": 12, "altura": 12, "x": -20, "cor": 5, "nome": "A"}));
+        ok(&mut srv, 2, "adicionar_forma", json!({"tipo": "retangulo", "largura": 12, "altura": 12, "x": -16, "cor": 2, "nome": "B"}));
+        ok(&mut srv, 3, "adicionar_forma", json!({"tipo": "retangulo", "largura": 12, "altura": 12, "x": 20, "cor": 5, "nome": "C"}));
+        ok(&mut srv, 4, "adicionar_forma", json!({"tipo": "retangulo", "largura": 12, "altura": 12, "x": 45, "cor": 37, "nome": "D"}));
+        // move several together with objetos + posicao
+        let msg = ok(&mut srv, 5, "ordem_de_costura", json!({"objetos": [1, 3], "posicao": "ultimo"}));
+        assert!(msg.contains("3 a 4"), "{msg}");
+        let names: Vec<&str> = srv.items.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(names, vec!["B", "D", "A", "C"]);
+        ok(&mut srv, 6, "ordem_de_costura", json!({"objetos": [2, 4], "posicao": 1}));
+        let names: Vec<&str> = srv.items.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(names, vec!["D", "C", "B", "A"]);
+        // otimizar_ordem with explicit colour order: red (5), green (37), blue (2)
+        let msg = ok(&mut srv, 7, "otimizar_ordem", json!({"cores": [5, 37, 2]}));
+        assert!(msg.contains("mantida") && msg.contains("2 objeto(s) sobreposto(s)"), "{msg}");
+        let names: Vec<&str> = srv.items.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(names, vec!["C", "A", "D", "B"]);
+        // already grouped: says so and leaves no undo checkpoint
+        let undo_before = srv.undo.len();
+        let msg = ok(&mut srv, 8, "otimizar_ordem", json!({"cores": [5, 37, 2]}));
+        assert!(msg.contains("já estava agrupada"), "{msg}");
+        assert_eq!(srv.undo.len(), undo_before);
+        // invalid colour code
+        assert!(srv.call("otimizar_ordem", &json!({"cores": [99]})).is_err());
+        // preview with all new params + tiny PNG reference picture
+        let pic_path = tmp("ref_bg.png");
+        let tiny = image::RgbImage::from_pixel(4, 4, image::Rgb([200, 100, 50]));
+        std::fs::write(&pic_path, render::png(&tiny)).unwrap();
+        let pv = call(
+            &mut srv,
+            9,
+            "previa",
+            json!({
+                "largura_px": 240,
+                "realista": true,
+                "espessura_linha_mm": 0.6,
+                "brilho": 150,
+                "luz_graus": 90,
+                "cortes": true,
+                "saltos": true,
+                "imagem_fundo": {
+                    "caminho": pic_path.to_string_lossy(),
+                    "largura_mm": 60,
+                    "centro_x": 0,
+                    "centro_y": 0,
+                    "opacidade": 0.4,
+                    "por_cima": false
+                }
+            }),
+        );
+        assert_eq!(pv["isError"], false, "{pv}");
+        assert_eq!(pv["content"][0]["type"], "image");
+        let note = pv["content"][1]["text"].as_str().unwrap();
+        assert!(note.contains("Cortes marcados:"), "{note}");
+        // errors: out-of-range and wrong-typed values
+        assert!(srv.call("previa", &json!({"brilho": 300})).is_err());
+        assert!(srv.call("previa", &json!({"cortes": "sim"})).is_err());
+        assert!(srv.call("previa", &json!({"espessura_linha_mm": 2.0})).is_err());
+        assert!(srv.call("previa", &json!({"imagem_fundo": {"caminho": pic_path.to_string_lossy(), "opacidade": 0.01}})).is_err());
+        assert!(srv.call("previa", &json!({"imagem_fundo": {"opacidade": 0.5}})).is_err());
     }
 }
