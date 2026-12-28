@@ -13,6 +13,8 @@ pub enum Purpose {
     Export(Format),
     TemplateImage,
     PickFolder,
+    ImportChart,
+    ExportChart,
 }
 
 impl Purpose {
@@ -25,6 +27,8 @@ impl Purpose {
             Purpose::Export(f) => format!("Exportar bordado {}", f.label()),
             Purpose::TemplateImage => "Abrir imagem de fundo (modelo)".into(),
             Purpose::PickFolder => "Escolher pasta".into(),
+            Purpose::ImportChart => "Importar cartela de linhas (CSV)".into(),
+            Purpose::ExportChart => "Exportar cartela de linhas (CSV)".into(),
         }
     }
     pub fn exts(self) -> Vec<&'static str> {
@@ -39,10 +43,11 @@ impl Purpose {
             Purpose::Export(f) => vec![f.ext()],
             Purpose::TemplateImage => vec!["png", "jpg", "jpeg", "bmp", "gif", "tif", "tiff", "webp"],
             Purpose::PickFolder => Vec::new(),
+            Purpose::ImportChart | Purpose::ExportChart => vec!["csv"],
         }
     }
     pub fn saving(self) -> bool {
-        matches!(self, Purpose::SaveProject | Purpose::ExportPes | Purpose::Export(_))
+        matches!(self, Purpose::SaveProject | Purpose::ExportPes | Purpose::Export(_) | Purpose::ExportChart)
     }
     pub fn picking_folder(self) -> bool {
         self == Purpose::PickFolder

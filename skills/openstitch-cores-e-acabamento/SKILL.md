@@ -1,20 +1,39 @@
 ---
 name: openstitch-cores-e-acabamento
-description: Cores da cartela, ordem de costura, conferência (prévia e estatísticas) e gravação do PES ou do projeto no OpenStitch. Use no fim de um desenho ou quando a pessoa pedir para trocar cores, reduzir trocas de linha ou exportar.
+description: Cartelas de linhas, cores, tecido, tipo de máquina, ordem de costura, conferência (prévia e estatísticas) e gravação do bordado ou do projeto no OpenStitch. Use no fim de um desenho ou quando a pessoa pedir para trocar cartela/cores, ajustar para um tecido, reduzir trocas de linha ou exportar.
 ---
 
-# Cores, ordem e acabamento
+# Cores, tecido, ordem e acabamento
 
-## Cores
-- A cartela tem 64 linhas: `listar_linhas` mostra código, nome e cor.
-- Toda chave de cor aceita código (1–64), `"#rrggbb"` (vira a linha mais
-  próxima) ou o nome da linha.
-- `definir_cor` troca a cor de objetos, inclusive de bordados PES abertos;
-  `alvo` escolhe preenchimento, linha ou ambos.
+## Cartelas e cores
+- A cartela padrão é a **OpenColours**; além dela há a cartela clássica de 64
+  cores e as cartelas CSV do usuário. `listar_cartelas` mostra todas e indica
+  qual está em uso.
+- `usar_cartela` com `cartela` (nome ou id) troca a cartela em uso. Passe
+  `converter: true` para trocar todas as cores já usadas no desenho pelas mais
+  próximas da nova cartela (entra num passo de desfazer); sem `converter`, as
+  cores já usadas ficam como estão.
+- `listar_linhas` mostra código, nome e cor da cartela em uso (ou de outra com
+  `cartela`).
+- Toda chave de cor aceita código da cartela em uso (ex.: `"OC012"`),
+  `"#rrggbb"` (vira a linha mais próxima da cartela em uso), número `1`–`64`
+  (cartela clássica) ou nome da linha.
+- `definir_cor` troca a cor de objetos, inclusive de bordados abertos; `alvo`
+  escolhe preenchimento, linha ou ambos.
 - Use poucas cores (até ~8–10). Degradês: 2–4 tons próximos da cartela em
   peças sobrepostas.
 - Um contorno escuro em ponto corrido ou cetim estreito (1–1,5 mm) define bem
   as formas.
+
+## Tecido e máquina
+- `definir_tecido` ajusta densidade, costura de base e compensação de puxada ao
+  gerar os pontos, sem alterar as formas: `fino`, `medio` (padrão), `grosso`,
+  `malha` ou `toalha`. Sem parâmetro, lista os cinco com dicas.
+  - Ex.: `toalha` reforça a cobertura e a costura de base para o fio não sumir
+    nos laços; `malha` aumenta a compensação de puxada; `fino` reduz a
+    densidade para não repuxar.
+- `definir_maquina` escolhe o tipo de máquina e avisa se o bastidor passar do
+  limite dela (sem parâmetro, lista os tipos disponíveis).
 
 ## Ordem de costura
 - O que é costurado depois fica por cima.

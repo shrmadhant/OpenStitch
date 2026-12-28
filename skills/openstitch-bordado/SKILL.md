@@ -13,8 +13,11 @@ description: Criar ou editar uma matriz de bordado no OpenStitch pelas ferrament
    (tamanho final, bastidor, onde gravar). Se der para decidir, decida e diga.
 
 ## Fluxo
-1. **Bastidor**: `novo_desenho` com o tamanho pedido (padrão 130 × 180 mm).
-   Não comece um desenho novo se a pessoa pediu para mexer no que está aberto.
+1. **Bastidor, máquina e tecido**: `novo_desenho` com o tamanho pedido (padrão
+   130 × 180 mm). Se a pessoa informou o tipo de máquina ou o tecido, use
+   `definir_maquina` e `definir_tecido` (`fino`, `medio`, `grosso`, `malha`,
+   `toalha`). Não comece um desenho novo se a pessoa pediu para mexer no que
+   está aberto.
 2. **Planeje as camadas** do fundo para a frente: o que é costurado depois
    fica por cima. Ex.: folhas e caule → pétalas de trás → pétalas da frente →
    miolo → detalhes e contornos → texto.
@@ -31,7 +34,8 @@ description: Criar ou editar uma matriz de bordado no OpenStitch pelas ferrament
    (`linhas_guia`), alinhe as peças a elas. Para copiar uma referência, use
    `previa` com `imagem_fundo`; com `cortes: true` aparecem tesouras onde a
    linha é cortada.
-6. **Acabamento**: `estatisticas`, ordem de costura e exportação com
+6. **Acabamento**: cartela de linhas (`listar_cartelas`, `usar_cartela`),
+   tecido (`definir_tecido`), `estatisticas`, ordem de costura e exportação com
    `exportar_bordado` em PES, PEC, DST, EXP, JEF, HUS, SHV, PCS, SEW
    ou XXX, ou `converter_pasta` para converter uma pasta inteira (skill
    openstitch-cores-e-acabamento).

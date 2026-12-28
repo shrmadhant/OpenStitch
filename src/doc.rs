@@ -428,6 +428,175 @@ impl Trims {
     }
 }
 
+/// Fatores de ajuste por tecido (estimativa).
+const TECIDO_FINO_DENS: f64 = 0.85;
+const TECIDO_GROSSO_DENS: f64 = 1.05;
+const TECIDO_GROSSO_PULL: f64 = 0.10;
+const TECIDO_MALHA_DENS: f64 = 0.95;
+const TECIDO_MALHA_PULL: f64 = 0.20;
+const TECIDO_TOALHA_DENS: f64 = 1.15;
+const TECIDO_TOALHA_PULL: f64 = 0.25;
+
+/// Fabric preset that adjusts density, underlay and pull compensation when sewing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Tecido {
+    Fino,
+    #[default]
+    Medio,
+    Grosso,
+    Malha,
+    Toalha,
+}
+
+impl Tecido {
+    pub const ALL: [Tecido; 5] = [
+        Tecido::Fino,
+        Tecido::Medio,
+        Tecido::Grosso,
+        Tecido::Malha,
+        Tecido::Toalha,
+    ];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Tecido::Fino => "fino",
+            Tecido::Medio => "medio",
+            Tecido::Grosso => "grosso",
+            Tecido::Malha => "malha",
+            Tecido::Toalha => "toalha",
+        }
+    }
+
+    pub fn from_id(s: &str) -> Option<Tecido> {
+        match s.trim().to_lowercase().as_str() {
+            "fino" => Some(Tecido::Fino),
+            "medio" | "médio" => Some(Tecido::Medio),
+            "grosso" => Some(Tecido::Grosso),
+            "malha" => Some(Tecido::Malha),
+            "toalha" => Some(Tecido::Toalha),
+            _ => None,
+        }
+    }
+
+    pub fn nome(self) -> &'static str {
+        match self {
+            Tecido::Fino => "Fino",
+            Tecido::Medio => "Médio",
+            Tecido::Grosso => "Grosso",
+            Tecido::Malha => "Malha",
+            Tecido::Toalha => "Toalha",
+        }
+    }
+
+    pub fn dica(self) -> &'static str {
+        match self {
+            Tecido::Fino => "Seda, cetim, tricoline: menos pontos para não franzir.",
+            Tecido::Medio => "Algodão e linho comuns: valores do objeto, sem mudança.",
+            Tecido::Grosso => "Jeans, lona, sarja: um pouco mais denso e compensado.",
+            Tecido::Malha => "Camiseta, moletom: base sempre ligada e mais compensação, porque estica.",
+            Tecido::Toalha => "Atoalhados e pelúcia: mais denso e com base, para os pontos não afundarem.",
+        }
+    }
+
+    pub fn is_default(&self) -> bool {
+        *self == Tecido::Medio
+    }
+
+    pub fn apply(self, s: &Sewing) -> Sewing {
+        let mut out = s.clone();
+        match self {
+            Tecido::Fino => {
+                out.satin_density *= TECIDO_FINO_DENS;
+                out.fill_density *= TECIDO_FINO_DENS;
+            }
+            Tecido::Medio => {}
+            Tecido::Grosso => {
+                out.satin_density *= TECIDO_GROSSO_DENS;
+                out.fill_density *= TECIDO_GROSSO_DENS;
+                out.pull_comp += TECIDO_GROSSO_PULL;
+            }
+            Tecido::Malha => {
+                out.satin_density *= TECIDO_MALHA_DENS;
+                out.fill_density *= TECIDO_MALHA_DENS;
+                out.underlay = true;
+                out.pull_comp += TECIDO_MALHA_PULL;
+            }
+            Tecido::Toalha => {
+                out.satin_density *= TECIDO_TOALHA_DENS;
+                out.fill_density *= TECIDO_TOALHA_DENS;
+                out.underlay = true;
+                out.pull_comp += TECIDO_TOALHA_PULL;
+            }
+        }
+        out
+    }
+}
+
+/// Machine category used to filter which hoop sizes are offered.
+pub struct Maquina {
+    pub id: &'static str,
+    pub nome: &'static str,
+    pub dica: &'static str,
+    pub max_w: f64,
+    pub max_h: f64,
+}
+
+pub const MAQUINAS: [Maquina; 6] = [
+    Maquina {
+        id: "qualquer",
+        nome: "Qualquer máquina",
+        dica: "Mostra todos os bastidores.",
+        max_w: 1000.0,
+        max_h: 1000.0,
+    },
+    Maquina {
+        id: "pequena",
+        nome: "Doméstica de bastidor pequeno",
+        dica: "Bastidores até 100 × 100 mm.",
+        max_w: 100.0,
+        max_h: 100.0,
+    },
+    Maquina {
+        id: "media",
+        nome: "Doméstica de bastidor médio",
+        dica: "Bastidores até 130 × 180 mm.",
+        max_w: 130.0,
+        max_h: 180.0,
+    },
+    Maquina {
+        id: "grande",
+        nome: "Doméstica de bastidor grande",
+        dica: "Bastidores até 200 × 300 mm.",
+        max_w: 200.0,
+        max_h: 300.0,
+    },
+    Maquina {
+        id: "semiprofissional",
+        nome: "Semiprofissional",
+        dica: "Bastidores até 300 × 300 mm.",
+        max_w: 300.0,
+        max_h: 300.0,
+    },
+    Maquina {
+        id: "multiagulhas",
+        nome: "Multiagulhas",
+        dica: "Bastidores até 360 × 500 mm.",
+        max_w: 360.0,
+        max_h: 500.0,
+    },
+];
+
+pub fn maquina(id: &str) -> &'static Maquina {
+    let k = id.trim().to_ascii_lowercase();
+    MAQUINAS.iter().find(|m| m.id == k).unwrap_or(&MAQUINAS[0])
+}
+
+pub fn hoop_fits(m: &Maquina, w: f64, h: f64) -> bool {
+    const TOL: f64 = 0.5;
+    (w <= m.max_w + TOL && h <= m.max_h + TOL) || (w <= m.max_h + TOL && h <= m.max_w + TOL)
+}
+
 /// What a project file holds.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Project {
@@ -440,6 +609,12 @@ pub struct Project {
     /// thread cut rule; older projects open with the default
     #[serde(default)]
     pub cortes: Trims,
+    /// custom thread colours from charts (slots 65..=255)
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub linhas: std::collections::BTreeMap<u8, crate::threads::Linha>,
+    /// selected fabric preset; older projects open with Medio
+    #[serde(default, skip_serializing_if = "Tecido::is_default")]
+    pub tecido: Tecido,
 }
 
 impl Shape {
@@ -508,4 +683,89 @@ fn probe_point(ring: &[P]) -> P {
     let a = ring[0];
     let b = ring[1];
     a.lerp(b, 0.5)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::threads::Linha;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn tecido_apply_medio_identical_and_malha_underlay() {
+        let base = Sewing {
+            underlay: false,
+            satin_density: 4.0,
+            fill_density: 5.0,
+            pull_comp: 0.1,
+            ..Sewing::default()
+        };
+        let med = Tecido::Medio.apply(&base);
+        assert_eq!(med.line, base.line);
+        assert_eq!(med.line_color, base.line_color);
+        assert_eq!(med.fill, base.fill);
+        assert_eq!(med.fill_color, base.fill_color);
+        assert_eq!(med.run_pitch, base.run_pitch);
+        assert_eq!(med.satin_width, base.satin_width);
+        assert_eq!(med.satin_density, base.satin_density);
+        assert_eq!(med.fill_density, base.fill_density);
+        assert_eq!(med.fill_angle, base.fill_angle);
+        assert_eq!(med.fill_stitch_len, base.fill_stitch_len);
+        assert_eq!(med.underlay, base.underlay);
+        assert_eq!(med.pull_comp, base.pull_comp);
+        assert_eq!(med.dir_mode, base.dir_mode);
+        assert_eq!(med.skip_under, base.skip_under);
+
+        let malha = Tecido::Malha.apply(&base);
+        assert!(malha.underlay);
+        assert!((malha.satin_density - 4.0 * 0.95).abs() < 1e-9);
+        assert!((malha.fill_density - 5.0 * 0.95).abs() < 1e-9);
+        assert!((malha.pull_comp - 0.30).abs() < 1e-9);
+
+        assert_eq!(Tecido::from_id("Médio"), Some(Tecido::Medio));
+        assert_eq!(Tecido::from_id("TOALHA"), Some(Tecido::Toalha));
+        assert_eq!(Tecido::from_id("desconhecido"), None);
+    }
+
+    #[test]
+    fn project_compat_and_round_trip_with_linhas_and_tecido() {
+        let old_json = r#"{"format":"bordado-1","hoop":{"w":130.0,"h":180.0},"items":[]}"#;
+        let old: Project = serde_json::from_str(old_json).unwrap();
+        assert!(old.linhas.is_empty());
+        assert_eq!(old.tecido, Tecido::Medio);
+
+        let mut linhas = BTreeMap::new();
+        linhas.insert(
+            65,
+            Linha {
+                cartela: "OpenColours".into(),
+                codigo: "OC015".into(),
+                nome: "Vermelho".into(),
+                rgb: [237, 38, 55],
+            },
+        );
+        let proj = Project {
+            format: "bordado-1".into(),
+            hoop: Hoop { w: 130.0, h: 180.0 },
+            items: Vec::new(),
+            guias: RulerGuides::default(),
+            cortes: Trims::default(),
+            linhas: linhas.clone(),
+            tecido: Tecido::Toalha,
+        };
+        let json = serde_json::to_string(&proj).unwrap();
+        let back: Project = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.linhas, linhas);
+        assert_eq!(back.tecido, Tecido::Toalha);
+    }
+
+    #[test]
+    fn maquina_lookup_and_hoop_fits() {
+        let m = maquina("media");
+        assert_eq!(m.id, "media");
+        assert!(hoop_fits(m, 130.0, 180.0));
+        assert!(hoop_fits(m, 180.0, 130.0));
+        assert!(!hoop_fits(m, 160.0, 260.0));
+        assert_eq!(maquina("nao-existe").id, "qualquer");
+    }
 }

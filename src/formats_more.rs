@@ -159,7 +159,7 @@ fn map_run_colors(runs: &[Run], table: &[u32], valid: impl Fn(usize) -> bool) ->
     let mut prev_chart: Option<u8> = None;
     let mut prev_idx: Option<usize> = None;
     for r in runs {
-        let c = r.color.clamp(1, 64);
+        let c = r.color;
         let rgb = threads::rgb(c);
         let mut idx = palette_nearest(table, &valid, rgb, None);
         if prev_idx == Some(idx) && prev_chart != Some(c) {
@@ -733,7 +733,7 @@ pub(crate) fn write_pcs(runs: &[Run]) -> Result<Vec<u8>, String> {
     let hoop_byte = if large { 1u8 } else { 0u8 };
     let (hoop_cx, hoop_cy) = if large { (360i32, 345i32) } else { (240i32, 240i32) };
 
-    let colors: Vec<[u8; 3]> = clean.iter().map(|r| threads::rgb(r.color.clamp(1, 64))).collect();
+    let colors: Vec<[u8; 3]> = clean.iter().map(|r| threads::rgb(r.color)).collect();
     let color_count = colors.len().max(16);
 
     let mut recs = Vec::new();
@@ -1241,7 +1241,7 @@ pub(crate) fn write_xxx(runs: &[Run]) -> Result<Vec<u8>, String> {
     if clean.len() > 65535 {
         return Err("cores demais para o formato XXX".into());
     }
-    let colors: Vec<[u8; 3]> = clean.iter().map(|r| threads::rgb(r.color.clamp(1, 64))).collect();
+    let colors: Vec<[u8; 3]> = clean.iter().map(|r| threads::rgb(r.color)).collect();
     let mut body = Vec::new();
     let (mut x, mut y) = (0i32, 0i32);
     let (mut min_x, mut max_x, mut min_y_up, mut max_y_up) = (0i32, 0i32, 0i32, 0i32);
@@ -1540,7 +1540,7 @@ mod tests {
         let pec = ru32(&pes, 8).unwrap() as usize;
         // PEC stitch subheader (20 bytes starting at pec + 512) + stitches + icons
         let pec_block = &pes[pec + 512..];
-        let colors: Vec<u8> = runs.iter().map(|r| r.color.clamp(1, 64)).collect();
+        let colors: Vec<u8> = runs.iter().map(|r| threads::pec_index(r.color)).collect();
 
         let mut phc = vec![0u8; 0x54 + colors.len()];
         phc[0..8].copy_from_slice(b"#PHC0000");

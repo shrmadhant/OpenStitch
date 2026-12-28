@@ -6,7 +6,7 @@
 use crate::doc::*;
 use crate::geom::*;
 use crate::prims::{ArcKind, Param, Prim};
-use crate::{batch, formats, guided, shapelib, render, stitch, svgimp, text, threads, trace, vector};
+use crate::{batch, charts, formats, guided, render, shapelib, stitch, svgimp, text, threads, trace, vector};
 use serde_json::{json, Map, Value};
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
@@ -30,6 +30,10 @@ pub struct Server {
     pub guides: RulerGuides,
     /// thread cut rule (kept with the project)
     pub trims: Trims,
+    /// fabric type (kept with the project)
+    pub tecido: Tecido,
+    /// machine type id ("qualquer" by default)
+    pub maquina: String,
     undo: Vec<Vec<Item>>,
     cache: stitch::Cache,
     /// the agent server's link to an open window (None inside the window itself)
@@ -124,7 +128,19 @@ impl Server {
 
     /// A server working on a given document (the window lends its own).
     pub fn with_doc(items: Vec<Item>, hoop: Hoop, name: String) -> Self {
-        Server { items, hoop, name, guides: RulerGuides::default(), trims: Trims::default(), undo: Vec::new(), cache: stitch::Cache::default(), link: None, last_live: None }
+        Server {
+            items,
+            hoop,
+            name,
+            guides: RulerGuides::default(),
+            trims: Trims::default(),
+            tecido: Tecido::default(),
+            maquina: "qualquer".into(),
+            undo: Vec::new(),
+            cache: stitch::Cache::default(),
+            link: None,
+            last_live: None,
+        }
     }
 
     /// Give the document back.
@@ -169,6 +185,7 @@ impl Server {
     }
 
     pub fn runs(&mut self) -> Vec<Run> {
+        self.cache.set_tecido(self.tecido);
         stitch::build_runs(&self.items, &mut self.cache, &self.trims)
     }
 
@@ -196,7 +213,11 @@ impl Server {
             "adicionar_texto" => self.t_text(a),
             "definir_costura" => self.t_sewing(a),
             "definir_cor" => self.t_color(a),
-            "listar_linhas" => Ok(vec![text_content(thread_table())]),
+            "listar_linhas" => self.t_list_threads(a),
+            "listar_cartelas" => self.t_list_charts(),
+            "usar_cartela" => self.t_use_chart(a),
+            "definir_tecido" => self.t_fabric(a),
+            "definir_maquina" => self.t_machine(a),
             "agrupar" => self.t_group(a, true),
             "desagrupar" => self.t_group(a, false),
             "ordem_de_costura" => self.t_order(a),
@@ -313,16 +334,26 @@ impl Server {
         self.items.clear();
         self.guides = RulerGuides::default();
         self.trims = Trims::default();
+        self.tecido = Tecido::default();
+        self.cache.set_tecido(self.tecido);
         self.hoop = Hoop { w, h };
         self.name = string(a, "nome").unwrap_or_else(|| "Sem título".into());
-        Ok(vec![text_content(format!(
+        let mut msg = format!(
             "Novo desenho \"{}\" num bastidor de {w} × {h} mm. Coordenadas em mm, com (0, 0) no centro do bastidor: x de {} a {}, y de {} a {} (y cresce para baixo).",
             self.name,
             -w / 2.0,
             w / 2.0,
             -h / 2.0,
             h / 2.0
-        ))])
+        );
+        let m = maquina(&self.maquina);
+        if !hoop_fits(m, w, h) {
+            msg.push_str(&format!(
+                " Atenção: este bastidor é maior que a máquina escolhida ({}, até {:.0} × {:.0} mm).",
+                m.nome, m.max_w, m.max_h
+            ));
+        }
+        Ok(vec![text_content(msg)])
     }
 
     fn t_open(&mut self, a: &Value) -> R {
@@ -333,14 +364,12 @@ impl Server {
             Some(Value::Array(list)) => {
                 let mut v = Vec::with_capacity(list.len());
                 for x in list {
-                    let Some(n) = x.as_u64().filter(|n| (1..=64).contains(n)) else {
-                        return Err(format!("código de cor inválido em 'cores_blocos' ({x}): use números inteiros da cartela de 1 a 64 (veja listar_linhas)"));
-                    };
-                    v.push(n as u8);
+                    let c = color(x).map_err(|e| format!("cor inválida em 'cores_blocos' ({x}): {e}"))?;
+                    v.push(c);
                 }
                 Some(v)
             }
-            Some(_) => return Err("'cores_blocos' deve ser uma lista de códigos de linha (números inteiros de 1 a 64)".into()),
+            Some(_) => return Err("'cores_blocos' deve ser uma lista de cores (códigos da cartela, 1-64, \"#rrggbb\" ou nomes; veja listar_linhas)".into()),
         };
         let cut_jumps = opt_cut_jumps(a)?;
         let data = std::fs::read(&path).map_err(|e| format!("não foi possível ler {}: {e}", path.display()))?;
@@ -349,6 +378,8 @@ impl Server {
         let mut hoop = None;
         let mut guides = None;
         let mut trims = None;
+        let mut tecido = None;
+        let mut linhas = None;
         let mut note = String::new();
         let new: Vec<Item> = if let Some(fmt) = formats::Format::from_ext(&ext) {
             let mut l = formats::read(fmt, &data, cut_jumps)?;
@@ -360,7 +391,7 @@ impl Server {
                     .runs
                     .iter()
                     .enumerate()
-                    .map(|(k, r)| format!("{}º {} ({})", k + 1, r.color, threads::name(r.color)))
+                    .map(|(k, r)| format!("{}º {} ({})", k + 1, threads::code(r.color), threads::name(r.color)))
                     .collect();
                 note = format!(
                     " O arquivo {} não traz cores ({} bloco(s)); cores usadas: {}. Você pode trocar com 'cores_blocos' ao abrir ou com definir_cor.",
@@ -411,6 +442,8 @@ impl Server {
                     hoop = Some(p.hoop);
                     guides = Some(p.guias);
                     trims = Some(p.cortes.clamped());
+                    tecido = Some(p.tecido);
+                    linhas = Some(p.linhas);
                     p.items
                 }
                 _ => {
@@ -425,6 +458,23 @@ impl Server {
         if new.is_empty() {
             return Err("o arquivo não tem nada para bordar".into());
         }
+        let mut new = new;
+        if add {
+            if let Some(l) = &linhas {
+                if !l.is_empty() {
+                    let mut remap = std::collections::HashMap::new();
+                    for (old_slot, linha) in l {
+                        let new_slot = threads::slot_for(linha)?;
+                        if new_slot != *old_slot {
+                            remap.insert(*old_slot, new_slot);
+                        }
+                    }
+                    if !remap.is_empty() {
+                        charts::remap_colors(&mut new, &remap);
+                    }
+                }
+            }
+        }
         self.checkpoint();
         if !add {
             self.items.clear();
@@ -434,8 +484,12 @@ impl Server {
             }
             self.guides = guides.unwrap_or_default();
             self.trims = trims.unwrap_or_default();
+            self.tecido = tecido.unwrap_or_default();
+            self.cache.set_tecido(self.tecido);
+            if let Some(l) = linhas {
+                threads::load_project(&l);
+            }
         }
-        let mut new = new;
         for it in &mut new {
             it.touch();
         }
@@ -450,7 +504,18 @@ impl Server {
             .enumerate()
             .map(|(i, it)| {
                 let b = it.bbox();
-                let cores: Vec<Value> = it.colors().iter().map(|&c| json!({"codigo": c, "nome": threads::name(c)})).collect();
+                let cores: Vec<Value> = it
+                    .colors()
+                    .iter()
+                    .map(|&c| {
+                        json!({
+                            "codigo": c,
+                            "codigo_cartela": threads::code(c),
+                            "cartela": threads::linha(c).cartela,
+                            "nome": threads::name(c),
+                        })
+                    })
+                    .collect();
                 let mut o = json!({
                     "numero": i + 1,
                     "nome": it.name,
@@ -575,7 +640,15 @@ impl Server {
 
     fn t_save(&mut self, a: &Value) -> R {
         let path = out_path(a, "bordado")?;
-        let p = Project { format: "bordado-1".into(), hoop: self.hoop, items: self.items.clone(), guias: self.guides.clone(), cortes: self.trims };
+        let p = Project {
+            format: "bordado-1".into(),
+            hoop: self.hoop,
+            items: self.items.clone(),
+            guias: self.guides.clone(),
+            cortes: self.trims,
+            linhas: threads::custom_used(&charts::used_colors(&self.items)),
+            tecido: self.tecido,
+        };
         let data = serde_json::to_vec_pretty(&p).map_err(|e| e.to_string())?;
         std::fs::write(&path, data).map_err(|e| format!("não foi possível gravar {}: {e}", path.display()))?;
         Ok(vec![text_content(format!("Projeto salvo em {} (abre no OpenStitch para continuar editando).", path.display()))])
@@ -631,7 +704,7 @@ impl Server {
             msg.push_str(&format!(" Atenção: {w}"));
         }
         if !fmt.has_colors() {
-            let list: Vec<String> = runs.iter().enumerate().map(|(k, r)| format!("{}º {} ({})", k + 1, r.color, threads::name(r.color))).collect();
+            let list: Vec<String> = runs.iter().enumerate().map(|(k, r)| format!("{}º {} ({})", k + 1, threads::code(r.color), threads::name(r.color))).collect();
             msg.push_str(&format!(" O formato {} não guarda as cores; ordem das linhas na máquina: {}.", fmt.label(), list.join(", ")));
         }
         Ok(vec![text_content(msg)])
@@ -674,7 +747,20 @@ impl Server {
         let runs = self.runs();
         let st = stitch::stats(&runs);
         let minutes = st.stitches as f64 / 600.0 + st.colors.saturating_sub(1) as f64 * 0.5;
-        let cores: Vec<Value> = runs.iter().enumerate().map(|(k, r)| json!({"ordem": k + 1, "codigo": r.color, "nome": threads::name(r.color), "pontos": r.segs.iter().map(|s| s.len()).sum::<usize>()})).collect();
+        let cores: Vec<Value> = runs
+            .iter()
+            .enumerate()
+            .map(|(k, r)| {
+                json!({
+                    "ordem": k + 1,
+                    "codigo": r.color,
+                    "codigo_cartela": threads::code(r.color),
+                    "cartela": threads::linha(r.color).cartela,
+                    "nome": threads::name(r.color),
+                    "pontos": r.segs.iter().map(|s| s.len()).sum::<usize>(),
+                })
+            })
+            .collect();
         let v = json!({
             "pontos": st.stitches,
             "blocos_de_cor": st.colors,
@@ -689,6 +775,8 @@ impl Server {
             "area_mm": if st.bbox.is_valid() { json!({"x_min": round1(st.bbox.min.x), "x_max": round1(st.bbox.max.x), "y_min": round1(st.bbox.min.y), "y_max": round1(st.bbox.max.y)}) } else { json!(null) },
             "bastidor_mm": [self.hoop.w, self.hoop.h],
             "cabe_no_bastidor": self.fits(&st.bbox),
+            "tecido": self.tecido.id(),
+            "maquina": self.maquina,
             "tempo_estimado_min": minutes.ceil(),
             "cores_em_ordem": cores,
         });
@@ -1158,7 +1246,7 @@ impl Server {
 
     fn t_color(&mut self, a: &Value) -> R {
         let idx = self.targets(a, false)?;
-        let c = color(a.get("cor").ok_or("informe 'cor' (código 1-64, \"#rrggbb\" ou nome da linha)")?)?;
+        let c = color(a.get("cor").ok_or("informe 'cor' (código da cartela em uso, 1-64 da cartela clássica, \"#rrggbb\" ou nome da linha)")?)?;
         let which = string(a, "alvo").unwrap_or_else(|| "auto".into());
         self.checkpoint();
         for &i in &idx {
@@ -1184,7 +1272,116 @@ impl Server {
             }
             self.items[i].touch();
         }
-        Ok(vec![text_content(format!("Cor {c:03} ({}) aplicada a {} objeto(s).", threads::name(c), idx.len()))])
+        Ok(vec![text_content(format!("Cor {} ({}) aplicada a {} objeto(s).", threads::code(c), threads::name(c), idx.len()))])
+    }
+
+    fn t_list_threads(&self, a: &Value) -> R {
+        let chart = match string(a, "cartela") {
+            Some(key) => charts::find(&key).ok_or_else(|| {
+                let avail: Vec<String> = charts::all().into_iter().map(|c| format!("{} ({})", c.nome, c.id)).collect();
+                format!("cartela \"{key}\" não encontrada; disponíveis: {} (veja listar_cartelas)", avail.join(", "))
+            })?,
+            None => charts::current(),
+        };
+        let mut s = format!("Cartela: {} (id: {})\nOrigem: {}\n{} linha(s) (código, nome, cor):\n", chart.nome, chart.id, chart.origem, chart.linhas.len());
+        for l in &chart.linhas {
+            s.push_str(&format!("{}  {}  #{:02x}{:02x}{:02x}\n", l.codigo, l.nome, l.rgb[0], l.rgb[1], l.rgb[2]));
+        }
+        s.push_str("Use o código em 'cor', 'cor_preenchimento' ou 'cor_linha' (ex.: \"OC012\" na OpenColours, ou 1 a 64 para a cartela clássica). Um \"#rrggbb\" vira a linha mais próxima da cartela em uso.");
+        Ok(vec![text_content(s)])
+    }
+
+    fn t_list_charts(&self) -> R {
+        let all = charts::all();
+        let cur = charts::current();
+        let mut s = format!("Cartelas disponíveis ({}):\n", all.len());
+        for c in &all {
+            let built = if c.fixa { " (do programa)" } else { "" };
+            let active = if c.id == cur.id { " [em uso]" } else { "" };
+            s.push_str(&format!("- {} (id: {}){} — {} cores — origem: {}{}\n", c.nome, c.id, built, c.linhas.len(), c.origem, active));
+        }
+        s.push_str("Use usar_cartela para trocar a cartela em uso (com converter=true para trocar as cores já usadas no desenho).");
+        Ok(vec![text_content(s)])
+    }
+
+    fn t_use_chart(&mut self, a: &Value) -> R {
+        let key = string(a, "cartela").ok_or("informe 'cartela' (nome ou id; veja listar_cartelas)")?;
+        let convert = opt_bool(a, "converter")?.unwrap_or(false);
+        let chart = charts::set_current(&key)?;
+        if !convert {
+            return Ok(vec![text_content(format!(
+                "Cartela em uso: {} ({} cores). As cores já usadas no desenho continuam como estão; para trocá-las pelas mais próximas desta cartela, use usar_cartela com converter=true.",
+                chart.nome,
+                chart.linhas.len()
+            ))]);
+        }
+        let before = self.items.clone();
+        let pairs = match charts::convert_colors(&mut self.items, &chart) {
+            Ok(p) => p,
+            Err(e) => {
+                self.items = before;
+                return Err(e);
+            }
+        };
+        if pairs.is_empty() {
+            self.items = before;
+            return Ok(vec![text_content(format!("Cartela em uso: {} ({} cores). O desenho não tem cores para trocar.", chart.nome, chart.linhas.len()))]);
+        }
+        let after = std::mem::replace(&mut self.items, before);
+        self.checkpoint();
+        self.items = after;
+        let list: Vec<String> = pairs.iter().map(|&(old, new)| format!("{} → {}", threads::label(old), threads::label(new))).collect();
+        Ok(vec![text_content(format!(
+            "Cartela em uso: {} ({} cores). {} cores trocadas: {}.",
+            chart.nome,
+            chart.linhas.len(),
+            pairs.len(),
+            list.join(", ")
+        ))])
+    }
+
+    fn t_fabric(&mut self, a: &Value) -> R {
+        let Some(raw) = string(a, "tecido") else {
+            let mut s = format!("Tecido atual: {} ({}).\nTipos disponíveis:\n", self.tecido.nome(), self.tecido.id());
+            for t in Tecido::ALL {
+                let mark = if t == self.tecido { " [atual]" } else { "" };
+                s.push_str(&format!("- {} ({}): {}{}\n", t.nome(), t.id(), t.dica(), mark));
+            }
+            return Ok(vec![text_content(s)]);
+        };
+        let Some(t) = Tecido::from_id(&raw) else {
+            let ids: Vec<&str> = Tecido::ALL.iter().map(|t| t.id()).collect();
+            return Err(format!("tecido \"{raw}\" desconhecido: use {}", ids.join(", ")));
+        };
+        self.tecido = t;
+        self.cache.set_tecido(t);
+        Ok(vec![text_content(format!("Tecido definido: {} ({}) — {}", t.nome(), t.id(), t.dica()))])
+    }
+
+    fn t_machine(&mut self, a: &Value) -> R {
+        let Some(raw) = string(a, "maquina") else {
+            let cur = maquina(&self.maquina);
+            let mut s = format!("Máquina atual: {} ({}).\nTipos disponíveis:\n", cur.nome, cur.id);
+            for m in &MAQUINAS {
+                let mark = if m.id == cur.id { " [atual]" } else { "" };
+                s.push_str(&format!("- {} ({}): {}{}\n", m.nome, m.id, m.dica, mark));
+            }
+            return Ok(vec![text_content(s)]);
+        };
+        let low = raw.to_lowercase();
+        let Some(m) = MAQUINAS.iter().find(|m| m.id.eq_ignore_ascii_case(&raw) || m.nome.to_lowercase() == low) else {
+            let ids: Vec<&str> = MAQUINAS.iter().map(|m| m.id).collect();
+            return Err(format!("máquina \"{raw}\" desconhecida: use {}", ids.join(", ")));
+        };
+        self.maquina = m.id.to_string();
+        let mut msg = format!("Máquina definida: {} ({}) — {}", m.nome, m.id, m.dica);
+        if !hoop_fits(m, self.hoop.w, self.hoop.h) {
+            msg.push_str(&format!(
+                " Atenção: o bastidor atual ({} × {} mm) é maior que a máquina escolhida ({}, até {:.0} × {:.0} mm).",
+                self.hoop.w, self.hoop.h, m.nome, m.max_w, m.max_h
+            ));
+        }
+        Ok(vec![text_content(msg)])
     }
 
     fn t_cut(&mut self, a: &Value) -> R {
@@ -1578,19 +1775,18 @@ impl Server {
     }
 
     fn t_optimize(&mut self, a: &Value) -> R {
+        let used = charts::used_colors(&self.items);
         let order: Vec<u8> = match a.get("cores") {
             None | Some(Value::Null) => crate::ops::color_order(&self.items),
             Some(Value::Array(list)) => {
                 let mut v = Vec::with_capacity(list.len());
                 for x in list {
-                    let Some(n) = x.as_u64().filter(|n| (1..=64).contains(n)) else {
-                        return Err(format!("código de cor inválido em 'cores' ({x}): use números da cartela de 1 a 64 (veja listar_linhas)"));
-                    };
-                    v.push(n as u8);
+                    let c = match_used_color(&used, x).map_err(|e| format!("cor inválida em 'cores' ({x}): {e}"))?;
+                    v.push(c);
                 }
                 v
             }
-            Some(_) => return Err("'cores' deve ser uma lista de códigos de linha (1 a 64)".into()),
+            Some(_) => return Err("'cores' deve ser uma lista de cores (códigos da cartela, 1-64, \"#rrggbb\" ou nomes; veja listar_linhas)".into()),
         };
         let before = self.runs().len();
         let prev = self.items.clone();
@@ -2035,39 +2231,87 @@ fn dedup(v: Vec<String>) -> Vec<String> {
     o
 }
 
-/// A thread colour from a chart code (1-64), "#rrggbb" or a thread name.
+fn color_int(n: u64) -> Result<u8, String> {
+    if (1..=64).contains(&n) {
+        return Ok(n as u8);
+    }
+    if (threads::FIRST_CUSTOM as u64..=255).contains(&n) && threads::is_custom(n as u8) {
+        return Ok(n as u8);
+    }
+    Err(format!(
+        "cor {n} não encontrada (use um código da cartela em uso, 1 a 64 da cartela clássica, \"#rrggbb\" ou o nome da linha; veja listar_linhas e listar_cartelas)"
+    ))
+}
+
+/// Match a colour against the slots already used in the design first (so
+/// codes or names of used colours work even if another chart is active),
+/// then fall back to `color()`.
+fn match_used_color(used: &[u8], x: &Value) -> Result<u8, String> {
+    if let Some(n) = x.as_u64() {
+        if let Ok(u) = u8::try_from(n) {
+            if used.contains(&u) {
+                return Ok(u);
+            }
+        }
+    }
+    if let Some(s) = x.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+        let low = s.to_lowercase();
+        if let Some(&c) = used.iter().find(|&&c| threads::code(c).to_lowercase() == low) {
+            return Ok(c);
+        }
+        if let Some(&c) = used.iter().find(|&&c| threads::name(c).to_lowercase() == low) {
+            return Ok(c);
+        }
+    }
+    color(x)
+}
+
+/// A thread colour from a slot integer, a code of the current chart, "#rrggbb"
+/// / "#rgb" (nearest in the current chart) or a thread name.
 fn color(v: &Value) -> Result<u8, String> {
     if let Some(n) = v.as_u64() {
-        if (1..=64).contains(&n) {
-            return Ok(n as u8);
-        }
-        return Err(format!("cor {n} fora da cartela (1 a 64; veja listar_linhas)"));
+        return color_int(n);
     }
-    let s = v.as_str().ok_or("a cor deve ser um número (1-64), \"#rrggbb\" ou o nome de uma linha")?.trim();
-    if let Ok(n) = s.parse::<u64>() {
-        return color(&json!(n));
+    let s = v
+        .as_str()
+        .ok_or("a cor deve ser um código da cartela em uso, um número (1-64), \"#rrggbb\" ou o nome de uma linha; veja listar_linhas e listar_cartelas")?
+        .trim();
+    if s.is_empty() {
+        return Err("informe uma cor (código da cartela em uso, 1 a 64 da cartela clássica, \"#rrggbb\" ou nome da linha; veja listar_linhas e listar_cartelas)".into());
+    }
+    let cur = charts::current();
+    let low = s.to_lowercase();
+    if let Some(i) = cur.linhas.iter().position(|l| l.codigo.trim().to_lowercase() == low) {
+        return charts::slot_for_entry(&cur, i);
+    }
+    if s.bytes().all(|b| b.is_ascii_digit()) {
+        let n = s.parse::<u64>().map_err(|_| format!("cor \"{s}\" inválida; veja listar_linhas e listar_cartelas"))?;
+        return color_int(n);
     }
     if let Some(hex) = s.strip_prefix('#') {
         let hex = if hex.len() == 3 { hex.chars().flat_map(|c| [c, c]).collect::<String>() } else { hex.to_string() };
         if hex.len() == 6 {
             if let Ok(v) = u32::from_str_radix(&hex, 16) {
-                return Ok(threads::nearest([(v >> 16) as u8, (v >> 8) as u8, v as u8]));
+                let rgb = [(v >> 16) as u8, (v >> 8) as u8, v as u8];
+                let i = charts::nearest_in(&cur, rgb).ok_or_else(|| format!("a cartela \"{}\" está vazia; veja listar_cartelas", cur.nome))?;
+                return charts::slot_for_entry(&cur, i);
             }
         }
-        return Err(format!("cor \"{s}\" inválida: use #rrggbb"));
+        return Err(format!("cor \"{s}\" inválida: use #rrggbb ou #rgb"));
     }
-    let low = s.to_lowercase();
-    (1..=64u8).find(|&i| threads::name(i).to_lowercase() == low).or_else(|| (1..=64u8).find(|&i| threads::name(i).to_lowercase().contains(&low))).ok_or(format!("linha \"{s}\" não encontrada; veja listar_linhas"))
-}
-
-fn thread_table() -> String {
-    let mut s = String::from("Cartela de linhas (código, nome, cor):\n");
-    for i in 1..=64u8 {
-        let c = threads::rgb(i);
-        s.push_str(&format!("{i:>2}  {}  #{:02x}{:02x}{:02x}\n", threads::name(i), c[0], c[1], c[2]));
+    if let Some(i) = cur.linhas.iter().position(|l| l.nome.to_lowercase() == low) {
+        return charts::slot_for_entry(&cur, i);
     }
-    s.push_str("Use o código em 'cor', 'cor_preenchimento' ou 'cor_linha'. Um \"#rrggbb\" também serve: vira a linha mais próxima da cartela.");
-    s
+    if let Some(i) = (1..=64u8).find(|&i| threads::PEC_THREADS[i as usize].name.to_lowercase() == low) {
+        return Ok(i);
+    }
+    if let Some(i) = cur.linhas.iter().position(|l| l.nome.to_lowercase().contains(&low)) {
+        return charts::slot_for_entry(&cur, i);
+    }
+    if let Some(i) = (1..=64u8).find(|&i| threads::PEC_THREADS[i as usize].name.to_lowercase().contains(&low)) {
+        return Ok(i);
+    }
+    Err(format!("linha \"{s}\" não encontrada na cartela \"{}\" nem na cartela clássica; veja listar_linhas ou listar_cartelas", cur.nome))
 }
 
 /// A path through points: straight segments, or a smooth curve (Catmull-Rom).
@@ -2176,9 +2420,9 @@ fn sewing_props() -> Map<String, Value> {
     let v = json!({
         "preenchimento": {"type": "string", "enum": ["nenhum", "tatami", "cetim"], "description": "Preenchimento de formas fechadas. tatami: áreas grandes; cetim: faixas estreitas (até ~7 mm)."},
         "linha": {"type": "string", "enum": ["nenhuma", "corrido", "triplo", "cetim"], "description": "Costura do contorno ou da linha."},
-        "cor": {"description": "Cor principal (preenchimento, ou a linha se não houver preenchimento): código 1-64, \"#rrggbb\" ou nome."},
-        "cor_preenchimento": {"description": "Código 1-64, \"#rrggbb\" ou nome da linha."},
-        "cor_linha": {"description": "Código 1-64, \"#rrggbb\" ou nome da linha."},
+        "cor": {"description": "Cor principal (preenchimento, ou a linha se não houver preenchimento): código da cartela em uso (ex.: \"OC012\"), número 1-64 (cartela clássica), \"#rrggbb\" ou nome."},
+        "cor_preenchimento": {"description": "Código da cartela em uso, número 1-64 (cartela clássica), \"#rrggbb\" ou nome da linha."},
+        "cor_linha": {"description": "Código da cartela em uso, número 1-64 (cartela clássica), \"#rrggbb\" ou nome da linha."},
         "densidade": {"type": "number", "description": "Linhas por mm do preenchimento tatami (padrão 4,5; 3-6 é o usual)."},
         "densidade_cetim": {"type": "number", "description": "Linhas por mm do cetim (padrão 4,5)."},
         "largura_cetim": {"type": "number", "description": "Largura da linha em cetim, mm (padrão 2; 0,5-10)."},
@@ -2241,6 +2485,8 @@ pub fn tools() -> Vec<Value> {
     let all_emb: Vec<&str> = formats::Format::ALL.iter().map(|f| f.label()).collect();
     let writable_exts: Vec<&str> = formats::Format::ALL.iter().copied().filter(|f| f.can_write()).map(|f| f.ext()).collect();
     let writable_labels: Vec<&str> = formats::Format::ALL.iter().copied().filter(|f| f.can_write()).map(|f| f.label()).collect();
+    let machine_ids: Vec<&str> = MAQUINAS.iter().map(|m| m.id).collect();
+    let fabric_ids: Vec<&str> = Tecido::ALL.iter().map(|t| t.id()).collect();
     vec![
         tool("ajuda", "Guia de uso e boas práticas de bordado para criar matrizes que bordam bem. Leia antes de começar um desenho.", schema(json!({}), &[])),
         tool(
@@ -2257,7 +2503,7 @@ pub fn tools() -> Vec<Value> {
                     "adicionar": {"type": "boolean", "description": "Acrescenta ao desenho atual em vez de substituir."},
                     "largura_mm": {"type": "number", "description": "Imagens: largura do resultado."},
                     "cores": {"type": "integer", "description": "Imagens: número de cores (1-12, padrão 6)."},
-                    "cores_blocos": {"type": "array", "items": {"type": "integer", "minimum": 1, "maximum": 64}, "description": "DST/EXP (sem cores): códigos das cores dos blocos (1-64) na ordem de costura."},
+                    "cores_blocos": {"type": "array", "items": {"anyOf": [{"type": "integer"}, {"type": "string"}]}, "description": "DST/EXP (sem cores): cores dos blocos na ordem de costura (código da cartela em uso, 1-64 da clássica, \"#rrggbb\" ou nome)."},
                     "saltos_corte": {"type": "integer", "minimum": 1, "maximum": 10, "description": "DST: quantos saltos seguidos contam como corte de linha (1-10, padrão 3)."}
                 }),
                 &["caminho"],
@@ -2283,9 +2529,39 @@ pub fn tools() -> Vec<Value> {
         tool(
             "definir_cor",
             "Troca a cor de objetos (também de bordados prontos).",
-            schema(json!({"objetos": objetos(), "cor": {"description": "Código 1-64, \"#rrggbb\" ou nome da linha."}, "alvo": {"type": "string", "enum": ["auto", "preenchimento", "linha", "ambos"]}}), &["objetos", "cor"]),
+            schema(json!({"objetos": objetos(), "cor": {"description": "Código da cartela em uso (ex.: \"OC012\"), número 1-64 (cartela clássica), \"#rrggbb\" ou nome da linha."}, "alvo": {"type": "string", "enum": ["auto", "preenchimento", "linha", "ambos"]}}), &["objetos", "cor"]),
         ),
-        tool("listar_linhas", "A cartela de 64 linhas: código, nome e cor de cada uma.", schema(json!({}), &[])),
+        tool(
+            "listar_linhas",
+            "A cartela de linhas em uso (ou a pedida): código, nome e cor de cada linha.",
+            schema(json!({"cartela": {"type": "string", "description": "Nome ou id de outra cartela (veja listar_cartelas). Sem informar, mostra a cartela em uso."}}), &[]),
+        ),
+        tool(
+            "listar_cartelas",
+            "Lista todas as cartelas de linhas disponíveis (as do programa e as do usuário) e indica qual está em uso.",
+            schema(json!({}), &[]),
+        ),
+        tool(
+            "usar_cartela",
+            "Escolhe a cartela de linhas em uso (nome ou id de listar_cartelas). Com converter=true, troca as cores já usadas no desenho pelas mais próximas da nova cartela.",
+            schema(
+                json!({
+                    "cartela": {"type": "string", "description": "Nome ou id da cartela (veja listar_cartelas)."},
+                    "converter": {"type": "boolean", "description": "Se true, troca todas as cores já usadas no desenho pelas mais próximas da nova cartela (padrão false)."}
+                }),
+                &["cartela"],
+            ),
+        ),
+        tool(
+            "definir_tecido",
+            "Define o tipo de tecido do desenho (ajusta densidade, costura de base e compensação de puxada ao gerar pontos). Sem 'tecido', lista os tipos disponíveis e o atual.",
+            schema(json!({"tecido": {"type": "string", "enum": &fabric_ids, "description": "Tipo de tecido: fino, medio (padrão), grosso, malha ou toalha."}}), &[]),
+        ),
+        tool(
+            "definir_maquina",
+            "Define o tipo de máquina de bordar (limita os bastidores sugeridos e avisa quando o bastidor passa do limite). Sem 'maquina', lista os tipos e o atual.",
+            schema(json!({"maquina": {"type": "string", "enum": &machine_ids, "description": "Id do tipo de máquina (sem informar, lista as opções)."}}), &[]),
+        ),
         tool("mover_objetos", "Move objetos: por dx/dy, ou levando o centro do conjunto para centro_x/centro_y.", schema(json!({"objetos": objetos(), "dx": {"type": "number"}, "dy": {"type": "number"}, "centro_x": {"type": "number"}, "centro_y": {"type": "number"}}), &["objetos"])),
         tool("girar_objetos", "Gira objetos (graus, sentido horário na tela) em torno do centro do conjunto ou de centro_x/centro_y.", schema(json!({"objetos": objetos(), "graus": {"type": "number"}, "centro_x": {"type": "number"}, "centro_y": {"type": "number"}}), &["objetos", "graus"])),
         tool("redimensionar_objetos", "Redimensiona objetos por 'escala' ou para 'largura'/'altura' em mm.", schema(json!({"objetos": objetos(), "escala": {"type": "number"}, "largura": {"type": "number"}, "altura": {"type": "number"}, "manter_proporcao": {"type": "boolean", "description": "padrão true"}}), &["objetos"])),
@@ -2308,9 +2584,9 @@ pub fn tools() -> Vec<Value> {
         ),
         tool(
             "otimizar_ordem",
-            "Junta objetos da mesma cor para ter menos trocas de linha, mantendo a ordem dentro de cada cor. Com 'cores', segue a sequência de códigos informada (as demais vêm depois). Avisa se objetos sobrepostos mudaram de frente para trás; confira na prévia.",
+            "Junta objetos da mesma cor para ter menos trocas de linha, mantendo a ordem dentro de cada cor. Com 'cores', segue a sequência informada (as demais vêm depois). Avisa se objetos sobrepostos mudaram de frente para trás; confira na prévia.",
             schema(
-                json!({"cores": {"type": "array", "items": {"type": "integer", "minimum": 1, "maximum": 64}, "description": "Ordem opcional das cores (códigos da cartela, 1 a 64)."}}),
+                json!({"cores": {"type": "array", "items": {"anyOf": [{"type": "integer"}, {"type": "string"}]}, "description": "Ordem opcional das cores (código da cartela, 1-64, \"#rrggbb\" ou nome)."}}),
                 &[],
             ),
         ),
@@ -2407,7 +2683,7 @@ pub fn tools() -> Vec<Value> {
             "Diz se o agente está ligado à janela aberta do OpenStitch (as mudanças aparecem ao vivo na tela da pessoa) ou trabalhando num desenho separado, sem janela.",
             schema(json!({}), &[]),
         ),
-        tool("estatisticas", "Pontos, cores na ordem, trocas de linha, cortes (e a regra atual), tamanho, se cabe no bastidor e tempo estimado.", schema(json!({}), &[])),
+        tool("estatisticas", "Pontos, cores na ordem (com código da cartela e cartela), trocas de linha, cortes (e a regra atual), tamanho, se cabe no bastidor, tecido, máquina e tempo estimado.", schema(json!({}), &[])),
         tool(
             "cortes_de_linha",
             "Consulta ou muda a regra de cortes de linha do desenho (salva no projeto e usada ao exportar PES). Sem parâmetros, informa a regra atual e quantos cortes o desenho tem. Nos saltos sem corte, a máquina deixa a linha passar por cima do tecido para ser cortada à mão depois; cada corte automático toma tempo da máquina.",
@@ -2486,7 +2762,7 @@ pub fn tools() -> Vec<Value> {
 const LIVE_ON: &str = "Conectado à janela aberta do OpenStitch: cada mudança aparece na tela da pessoa e pode ser desfeita com Ctrl+Z.";
 const LIVE_OFF: &str = "A janela do OpenStitch não está aberta, ou não permite o agente (Arquivo → Permitir agente de IA): trabalhando num desenho separado, sem janela. Grave com exportar_bordado, exportar_pes ou salvar_projeto.";
 
-const INSTRUCTIONS: &str = "OpenStitch cria matrizes de bordado. Comece com 'ajuda' (boas práticas) e 'conexao' (se a janela do app está aberta, o trabalho aparece ao vivo nela e o desenho dela é o que você edita; então não chame novo_desenho sem a pessoa pedir, para não apagar o que ela fez). Sem janela, comece com 'novo_desenho'. Desenhe com adicionar_svg (o mais expressivo), adicionar_forma e adicionar_texto; ajuste com definir_costura e definir_cor; confira com previa e estatisticas; grave com exportar_bordado (PES, PEC, DST, EXP, JEF, HUS, SHV, PCS, SEW ou XXX) ou exportar_pes, ou converta uma pasta com converter_pasta. Medidas em mm, (0,0) no centro do bastidor, y para baixo.";
+const INSTRUCTIONS: &str = "OpenStitch cria matrizes de bordado. Comece com 'ajuda' (boas práticas) e 'conexao' (se a janela do app está aberta, o trabalho aparece ao vivo nela e o desenho dela é o que você edita; então não chame novo_desenho sem a pessoa pedir, para não apagar o que ela fez). Sem janela, comece com 'novo_desenho'. Desenhe com adicionar_svg (o mais expressivo), adicionar_forma e adicionar_texto; ajuste com definir_costura, definir_cor (cartela padrão OpenColours, códigos como \"OC012\", 1-64 clássicos ou \"#rrggbb\"; veja listar_cartelas, usar_cartela e listar_linhas), definir_tecido e definir_maquina; confira com previa e estatisticas; grave com exportar_bordado (PES, PEC, DST, EXP, JEF, HUS, SHV, PCS, SEW ou XXX) ou exportar_pes, ou converta uma pasta com converter_pasta. Medidas em mm, (0,0) no centro do bastidor, y para baixo.";
 
 const GUIDE: &str = "\
 GUIA DO OPENSTITCH PARA AGENTES
@@ -2508,7 +2784,8 @@ Boas práticas de bordado
 - Tatami: densidade 4-5 linhas/mm; comprimento do ponto 3-4 mm. Para áreas muito grandes, 3,5-4 deixa o bordado mais macio.
 - Direção: \"automatica\" faz os pontos seguirem a forma (ótimo para pétalas, folhas, faixas curvas, letras). \"manual\" com linhas_orientacao dá controle total (ex.: nervuras de folha: linhas atravessando a folha de borda a borda, inclinadas como as nervuras). Formas vizinhas com direções diferentes ficam mais bonitas e realçam o relevo.
 - Sobreposição: deixe peças vizinhas se sobreporem ~1 mm (a de cima cobre a de baixo) para não aparecer o tecido entre elas.
-- Cores e ordem: cada troca de cor custa tempo. Use poucas cores (até ~8-10); otimizar_ordem agrupa por cor (aceita 'cores' para escolher a sequência e mantém a ordem dentro de cada cor), e ordem_de_costura move um ou vários objetos juntos. Degradês: use 2-4 tons da cartela em peças sobrepostas (listar_linhas mostra os tons).
+- Cores e cartelas: a cartela padrão é a OpenColours (códigos como \"OC012\"). Use listar_cartelas para ver as cartelas (inclusive as do usuário em CSV), usar_cartela para trocar (com converter=true converte as cores do desenho) e listar_linhas para listar as linhas. Em 'cor', use código da cartela em uso, 1-64 (cartela clássica), \"#rrggbb\" (linha mais próxima da cartela em uso) ou nome. Cada troca de cor custa tempo: use poucas cores (até ~8-10); otimizar_ordem agrupa por cor (aceita 'cores' para escolher a sequência e mantém a ordem dentro de cada cor), e ordem_de_costura move um ou vários objetos juntos. Degradês: use 2-4 tons da cartela em peças sobrepostas.
+- Tecido e máquina: definir_tecido (fino, medio, grosso, malha, toalha) ajusta densidade, costura de base e compensação de puxada ao gerar pontos; definir_maquina define o tipo de máquina e avisa quando o bastidor passa do limite dela.
 - Cortes de linha: cortes_de_linha ajusta quando a máquina corta nos saltos (\"sempre\", \"entre_objetos\" ou \"nunca\") e o salto mínimo (2-50 mm).
 - Contorno: um contorno em ponto corrido ou cetim estreito (1-1,5 mm) numa cor escura define bem as formas.
 - Costura de base: deixe ligada em preenchimentos (estabiliza o tecido).
@@ -2542,9 +2819,28 @@ mod tests {
         d.join(name)
     }
 
+    struct CustomGuard(std::sync::MutexGuard<'static, ()>);
+
+    impl CustomGuard {
+        fn lock() -> Self {
+            let g = threads::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            threads::set_custom(Default::default());
+            let _ = charts::set_current(charts::DEFAULT_ID);
+            CustomGuard(g)
+        }
+    }
+
+    impl Drop for CustomGuard {
+        fn drop(&mut self) {
+            threads::set_custom(Default::default());
+            let _ = charts::set_current(charts::DEFAULT_ID);
+        }
+    }
+
     /// A whole MCP conversation: handshake, tool list, drawing, export, read back.
     #[test]
     fn mcp_conversation_creates_and_exports() {
+        let _guard = CustomGuard::lock();
         let mut srv = Server::default();
         let init = srv.handle(&json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "teste", "version": "1"}}})).unwrap();
         assert_eq!(init["result"]["serverInfo"]["name"], "openstitch");
@@ -2590,6 +2886,7 @@ mod tests {
     /// Etapa 11: guide lines are kept with the project; measuring changes nothing.
     #[test]
     fn guides_and_measures() {
+        let _guard = CustomGuard::lock();
         let mut srv = Server::default();
         let msg = ok(&mut srv, 1, "linhas_guia", json!({"acao": "adicionar", "verticais": [20, -20], "horizontais": 10}));
         assert!(msg.contains("x = -20, 20") && msg.contains("y = 10"), "{msg}");
@@ -2626,6 +2923,7 @@ mod tests {
     /// Etapa 10: shapes from the library.
     #[test]
     fn library_shapes_by_name() {
+        let _guard = CustomGuard::lock();
         let mut srv = Server::default();
         let list = ok(&mut srv, 1, "listar_formas", json!({"categoria": "Corações"}));
         assert!(list.contains("coracao-vazado") && !list.contains("borboleta"), "{list}");
@@ -2636,7 +2934,9 @@ mod tests {
         let b = srv.items[0].bbox();
         assert!((b.w() - 30.0).abs() < 0.2 && b.h() < 30.0 && (b.center().x + 20.0).abs() < 0.1);
         let Body::Shape(s) = &srv.items[0].body else { panic!() };
-        assert_eq!(s.sew.fill_color, threads::nearest([0, 0, 255]));
+        let cur = charts::current();
+        let want = charts::slot_for_entry(&cur, charts::nearest_in(&cur, [0, 0, 255]).unwrap()).unwrap();
+        assert_eq!(s.sew.fill_color, want);
         assert_eq!(srv.items[0].name, "Coração");
         // several pieces come grouped, default size 40 mm
         let msg = ok(&mut srv, 4, "adicionar_forma", json!({"tipo": "flores/tulipa", "x": 30, "nome": "Tulipa do canto"}));
@@ -2773,6 +3073,7 @@ mod tests {
     /// satin stem), exported and read back; preview in shots/flor_mcp.png.
     #[test]
     fn agent_draws_a_flower() {
+        let _guard = CustomGuard::lock();
         let mut srv = Server::default();
         ok(&mut srv, 1, "novo_desenho", json!({"largura_bastidor": 100, "altura_bastidor": 100, "nome": "flor"}));
         // stem and leaves first (behind)
@@ -2841,6 +3142,7 @@ mod tests {
 
     #[test]
     fn order_and_look() {
+        let _guard = CustomGuard::lock();
         let mut srv = Server::default();
         // 1: red left, 2: blue overlapping red, 3: red right, 4: green far
         ok(&mut srv, 1, "adicionar_forma", json!({"tipo": "retangulo", "largura": 12, "altura": 12, "x": -20, "cor": 5, "nome": "A"}));
@@ -2907,6 +3209,7 @@ mod tests {
 
     #[test]
     fn trims_by_agent() {
+        let _guard = CustomGuard::lock();
         let mut srv = Server::default();
         assert!(tools().iter().any(|t| t["name"] == "cortes_de_linha"));
         // object 1 has two pieces 10 mm apart; object 2 (same colour) starts 25 mm away
@@ -2959,6 +3262,7 @@ mod tests {
 
     #[test]
     fn export_and_open_formats() {
+        let _guard = CustomGuard::lock();
         let mut srv = Server::default();
         assert!(tools().iter().any(|t| t["name"] == "exportar_bordado"));
         ok(&mut srv, 1, "adicionar_forma", json!({"tipo": "retangulo", "largura": 12, "altura": 12, "x": -15, "cor": 5}));
@@ -3132,5 +3436,130 @@ mod tests {
         let mut bmp_srv = Server::default();
         let msg = ok(&mut bmp_srv, 9, "abrir", json!({"caminho": f_bmp.to_string_lossy()}));
         assert!(msg.contains("aberto") && !bmp_srv.items.is_empty(), "{msg}");
+    }
+
+    #[test]
+    fn charts_colors_and_conversion() {
+        let _guard = CustomGuard::lock();
+        let mut srv = Server::default();
+        let list = tools();
+        for name in ["listar_cartelas", "usar_cartela", "listar_linhas", "definir_tecido", "definir_maquina"] {
+            assert!(list.iter().any(|t| t["name"] == name), "missing tool {name}");
+        }
+
+        // listar_cartelas lists OpenColours and the classic chart
+        let ch = ok(&mut srv, 1, "listar_cartelas", json!({}));
+        assert!(ch.contains("OpenColours") && ch.contains(threads::CLASSIC_NAME), "{ch}");
+        assert!(ch.contains("(do programa)") && ch.contains("[em uso]"), "{ch}");
+
+        // listar_linhas shows current chart (OpenColours) or named chart
+        let oc_lines = ok(&mut srv, 2, "listar_linhas", json!({}));
+        assert!(oc_lines.contains("OpenColours") && oc_lines.contains("OC012"), "{oc_lines}");
+        let cl_lines = ok(&mut srv, 3, "listar_linhas", json!({"cartela": "classica"}));
+        assert!(cl_lines.contains(threads::CLASSIC_NAME) && cl_lines.contains("Vermelho"), "{cl_lines}");
+
+        // definir_cor with "OC012" gives a custom slot with that code
+        ok(&mut srv, 4, "adicionar_forma", json!({"tipo": "retangulo", "largura": 15, "altura": 15}));
+        let msg = ok(&mut srv, 5, "definir_cor", json!({"objetos": [1], "cor": "OC012"}));
+        assert!(msg.contains("OC012"), "{msg}");
+        let c_oc = srv.items[0].colors()[0];
+        assert!(c_oc >= threads::FIRST_CUSTOM && threads::is_custom(c_oc), "slot {c_oc}");
+        assert_eq!(threads::code(c_oc), "OC012");
+        let listed = ok(&mut srv, 6, "listar_objetos", json!({}));
+        assert!(listed.contains("\"codigo_cartela\": \"OC012\"") && listed.contains("\"cartela\": \"OpenColours\""), "{listed}");
+
+        // "#ff0000" gives the nearest OpenColours red
+        ok(&mut srv, 7, "definir_cor", json!({"objetos": [1], "cor": "#ff0000"}));
+        let c_red = srv.items[0].colors()[0];
+        assert!(c_red >= threads::FIRST_CUSTOM && threads::is_custom(c_red), "slot {c_red}");
+        let oc = charts::opencolours();
+        let want_red = charts::slot_for_entry(&oc, charts::nearest_in(&oc, [255, 0, 0]).unwrap()).unwrap();
+        assert_eq!(c_red, want_red);
+        let rgb = threads::rgb(c_red);
+        assert!(rgb[0] > rgb[1] && rgb[0] > rgb[2], "not red: {rgb:?}");
+
+        // integer 5 is still classic slot 5
+        let msg = ok(&mut srv, 8, "definir_cor", json!({"objetos": [1], "cor": 5}));
+        assert!(msg.contains("005") && msg.contains("Vermelho"), "{msg}");
+        assert_eq!(srv.items[0].colors()[0], 5);
+        assert!(!threads::is_custom(5));
+
+        // usar_cartela without converter keeps existing colours
+        let msg = ok(&mut srv, 9, "usar_cartela", json!({"cartela": "classica"}));
+        assert!(msg.contains("converter=true"), "{msg}");
+        assert_eq!(srv.items[0].colors()[0], 5);
+
+        // usar_cartela with converter=true moves classic slots to custom slots (and undo restores)
+        ok(&mut srv, 10, "adicionar_forma", json!({"tipo": "retangulo", "largura": 15, "altura": 15, "x": 25, "cor": 2}));
+        assert_eq!(srv.items[0].colors()[0], 5);
+        assert_eq!(srv.items[1].colors()[0], 2);
+        let msg = ok(&mut srv, 11, "usar_cartela", json!({"cartela": "opencolours", "converter": true}));
+        assert!(msg.contains("2 cores trocadas:") && msg.contains("→"), "{msg}");
+        let c0 = srv.items[0].colors()[0];
+        let c1 = srv.items[1].colors()[0];
+        assert!(c0 >= threads::FIRST_CUSTOM && threads::is_custom(c0));
+        assert!(c1 >= threads::FIRST_CUSTOM && threads::is_custom(c1));
+        assert_eq!(threads::linha(c0).cartela, "OpenColours");
+        assert_eq!(threads::linha(c1).cartela, "OpenColours");
+
+        // undo restores classic slots
+        ok(&mut srv, 12, "desfazer", json!({}));
+        assert_eq!(srv.items[0].colors()[0], 5);
+        assert_eq!(srv.items[1].colors()[0], 2);
+
+        // convert again, reorder by chart code, and round-trip via .bordado
+        ok(&mut srv, 13, "usar_cartela", json!({"cartela": "opencolours", "converter": true}));
+        let code0 = threads::code(srv.items[0].colors()[0]);
+        let code1 = threads::code(srv.items[1].colors()[0]);
+        ok(&mut srv, 14, "otimizar_ordem", json!({"cores": [code1, code0]}));
+        assert_eq!(threads::code(srv.items[0].colors()[0]), code1);
+
+        let f = tmp("cartela_custom.bordado");
+        let _ = std::fs::remove_file(&f);
+        ok(&mut srv, 15, "definir_tecido", json!({"tecido": "malha"}));
+        ok(&mut srv, 16, "salvar_projeto", json!({"caminho": f.to_string_lossy()}));
+        threads::set_custom(Default::default());
+        let mut other = Server::default();
+        ok(&mut other, 17, "abrir", json!({"caminho": f.to_string_lossy()}));
+        assert_eq!(other.tecido, Tecido::Malha);
+        assert_eq!(threads::code(other.items[0].colors()[0]), code1);
+        assert!(threads::is_custom(other.items[0].colors()[0]));
+    }
+
+    #[test]
+    fn fabric_and_machine_tools() {
+        let mut srv = Server::default();
+
+        // list fabrics without argument
+        let list = ok(&mut srv, 1, "definir_tecido", json!({}));
+        assert!(list.contains("fino") && list.contains("toalha") && list.contains("[atual]"), "{list}");
+
+        // definir_tecido toalha raises the stitch count of a filled shape
+        ok(&mut srv, 2, "adicionar_forma", json!({"tipo": "retangulo", "largura": 20, "altura": 20}));
+        let medio_stitches = stitch::stats(&srv.runs()).stitches;
+        let msg = ok(&mut srv, 3, "definir_tecido", json!({"tecido": "toalha"}));
+        assert!(msg.contains("Toalha"), "{msg}");
+        assert_eq!(srv.tecido, Tecido::Toalha);
+        let toalha_stitches = stitch::stats(&srv.runs()).stitches;
+        assert!(toalha_stitches > medio_stitches, "expected toalha ({toalha_stitches}) > medio ({medio_stitches})");
+        let st = ok(&mut srv, 4, "estatisticas", json!({}));
+        assert!(st.contains("\"tecido\": \"toalha\"") && st.contains("\"maquina\": \"qualquer\""), "{st}");
+        assert!(srv.call("definir_tecido", &json!({"tecido": "seda_falsa"})).is_err());
+
+        // list machines without argument
+        let mlist = ok(&mut srv, 5, "definir_maquina", json!({}));
+        assert!(mlist.contains("qualquer") && mlist.contains("pequena") && mlist.contains("[atual]"), "{mlist}");
+
+        // definir_maquina pequena + a 130x180 hoop gives the warning
+        let msg = ok(&mut srv, 6, "definir_maquina", json!({"maquina": "pequena"}));
+        assert!(msg.contains("Atenção"), "{msg}");
+        assert_eq!(srv.maquina, "pequena");
+        let msg = ok(&mut srv, 7, "novo_desenho", json!({"largura_bastidor": 130, "altura_bastidor": 180}));
+        assert!(msg.contains("Atenção: este bastidor é maior que a máquina escolhida"), "{msg}");
+        let msg = ok(&mut srv, 8, "novo_desenho", json!({"largura_bastidor": 100, "altura_bastidor": 100}));
+        assert!(!msg.contains("Atenção"), "{msg}");
+        let st = ok(&mut srv, 9, "estatisticas", json!({}));
+        assert!(st.contains("\"maquina\": \"pequena\""), "{st}");
+        assert!(srv.call("definir_maquina", &json!({"maquina": "inexistente"})).is_err());
     }
 }

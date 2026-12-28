@@ -8,7 +8,7 @@ use crate::stitch::{self, Cache, Cmd};
 use crate::prims::{self, ArcKind, Param, Prim};
 use crate::measure::{self, Units};
 use crate::formats::{self, DstOpts, Format, Loaded};
-use crate::{autosave, batch, clip, ops, render, scan, shapelib, svgimp, text, threads, trace, vector};
+use crate::{autosave, batch, charts, clip, ops, render, scan, shapelib, svgimp, text, threads, trace, vector};
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -616,6 +616,8 @@ mod tests {
                 items: vec![square(p(10.0, 20.0), 8.0)],
                 guias: RulerGuides { x: vec![-15.0, 15.0], y: vec![25.0] },
                 cortes: Trims { quando: TrimWhen::BetweenObjects, minimo_mm: 7.5 },
+                linhas: Default::default(),
+                tecido: Default::default(),
             },
         };
         let old_path = autosave::write(&dir, old_pid, &copy).unwrap();
@@ -1065,6 +1067,121 @@ mod tests {
         assert!(m.app.trace_dlg.is_none());
         assert_eq!(m.app.items.len(), before + 1);
     }
+
+    struct ResetThreads;
+    impl Drop for ResetThreads {
+        fn drop(&mut self) {
+            threads::set_custom(Default::default());
+            let _ = charts::set_current(charts::DEFAULT_ID);
+        }
+    }
+
+    #[test]
+    fn color_picker_click_uses_opencolours_custom_slot() {
+        let _lock = threads::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _reset = ResetThreads;
+        threads::set_custom(Default::default());
+        let oc = charts::set_current(charts::DEFAULT_ID).unwrap();
+        assert!(oc.linhas.len() > 3);
+
+        let mut m = Mouse::new();
+        m.app.sel = vec![0];
+        m.app.side = Side::Color;
+        m.app.target = Target::Region;
+        m.step(vec![]);
+        m.step(vec![]);
+
+        let idx = 3;
+        assert!(m.app.palette_rects.len() > idx);
+        let target_rect = m.app.palette_rects[idx];
+        m.click(target_rect.center());
+
+        let sew = shape_sew(&m.app.items, 0).unwrap();
+        assert!(sew.fill_color >= threads::FIRST_CUSTOM);
+        assert!(threads::is_custom(sew.fill_color));
+        assert_eq!(threads::linha(sew.fill_color).codigo, oc.linhas[idx].codigo);
+    }
+
+    #[test]
+    fn save_project_keeps_only_used_custom_slots() {
+        let _lock = threads::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _reset = ResetThreads;
+        threads::set_custom(Default::default());
+
+        let dir = std::env::temp_dir().join(format!("openstitch-app-save-slots-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let oc = charts::opencolours();
+        let used_slot = charts::slot_for_entry(&oc, 0).unwrap();
+        let unused_slot = charts::slot_for_entry(&oc, 1).unwrap();
+        assert!(used_slot >= threads::FIRST_CUSTOM);
+        assert!(unused_slot >= threads::FIRST_CUSTOM);
+
+        let mut m = Mouse::new();
+        if let Body::Shape(sh) = &mut m.app.items[0].body {
+            sh.sew.fill_color = used_slot;
+        }
+        m.app.tecido = Tecido::Malha;
+        let path = dir.join("com_cartela.bordado");
+        m.app.save_to(Purpose::SaveProject, path.clone());
+
+        let data = std::fs::read(&path).unwrap();
+        let proj: Project = serde_json::from_slice(&data).unwrap();
+        assert_eq!(proj.linhas.len(), 1);
+        assert!(proj.linhas.contains_key(&used_slot));
+        assert!(!proj.linhas.contains_key(&unused_slot));
+        assert_eq!(proj.tecido, Tecido::Malha);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_old_project_without_linhas_or_tecido_gives_medio() {
+        let _lock = threads::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _reset = ResetThreads;
+        threads::set_custom(Default::default());
+
+        let dir = std::env::temp_dir().join(format!("openstitch-app-old-proj-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let old_json = serde_json::json!({
+            "format": "bordado-1",
+            "hoop": { "w": 130.0, "h": 180.0 },
+            "items": [square(p(0.0, 0.0), 10.0)],
+            "guias": { "x": [], "y": [] },
+            "cortes": { "quando": "entre_objetos", "minimo_mm": 5.0 }
+        });
+        let path = dir.join("antigo.bordado");
+        std::fs::write(&path, serde_json::to_vec_pretty(&old_json).unwrap()).unwrap();
+
+        let mut m = Mouse::new();
+        m.app.tecido = Tecido::Toalha;
+        m.app.cache.set_tecido(Tecido::Toalha);
+        m.app.open_path(path);
+
+        assert_eq!(m.app.tecido, Tecido::Medio);
+        assert_eq!(m.app.cache.tecido(), Tecido::Medio);
+        assert!(threads::custom().is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hoops_for_filters_by_machine() {
+        let all = hoops_for("qualquer");
+        assert_eq!(all.len(), HOOPS.len());
+        let limited = MAQUINAS
+            .iter()
+            .find(|m| !hoop_fits(m, 272.0, 408.0))
+            .expect("should have a machine smaller than the largest hoop");
+        let filtered = hoops_for(limited.id);
+        assert!(!filtered.is_empty());
+        assert!(filtered.len() < HOOPS.len());
+        assert!(filtered.iter().all(|&(_, w, h)| hoop_fits(limited, w, h)));
+        assert!(!filtered.iter().any(|&(_, w, h)| w == 272.0 && h == 408.0));
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1310,6 +1427,149 @@ impl Default for BatchDlg {
     }
 }
 
+#[derive(Default)]
+struct ChartsDlg {
+    open: bool,
+    selected_id: String,
+    edit: Option<charts::Chart>,
+    edit_orig_id: String,
+    dirty: bool,
+    delete_confirm: Option<String>,
+    msg: String,
+    msg_err: bool,
+}
+
+#[derive(Default)]
+struct SwapChartDlg {
+    open: bool,
+    target_id: String,
+    result: String,
+    result_err: bool,
+}
+
+fn hoops_for(maquina_id: &str) -> Vec<(&'static str, f64, f64)> {
+    let m = maquina(maquina_id);
+    HOOPS.iter().copied().filter(|&(_, w, h)| hoop_fits(m, w, h)).collect()
+}
+
+fn unique_chart_name(base: &str, existing: &[charts::Chart]) -> String {
+    let taken = |cand: &str| {
+        let sl = charts::slug(cand);
+        existing.iter().any(|c| c.nome.eq_ignore_ascii_case(cand) || c.id == sl)
+    };
+    if !taken(base) {
+        return base.to_string();
+    }
+    let mut n = 2usize;
+    loop {
+        let cand = format!("{base} ({n})");
+        if !taken(&cand) {
+            return cand;
+        }
+        n += 1;
+    }
+}
+
+fn next_free_code(linhas: &[threads::Linha]) -> String {
+    let mut n = linhas.len() + 1;
+    loop {
+        let code = format!("{n:03}");
+        if !linhas.iter().any(|l| l.codigo.eq_ignore_ascii_case(&code)) {
+            return code;
+        }
+        n += 1;
+    }
+}
+
+fn chart_entry_label(chart_id: &str, entry: &threads::Linha) -> String {
+    if chart_id == "classica" {
+        entry
+            .codigo
+            .parse::<u8>()
+            .map(threads::label)
+            .unwrap_or_else(|_| format!("{} {}", entry.codigo, entry.nome))
+    } else {
+        format!("{} {}", entry.codigo, entry.nome)
+    }
+}
+
+fn draw_chart_picker(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    cur: u8,
+    mut rects_out: Option<&mut Vec<Rect>>,
+) -> Option<Result<u8, String>> {
+    let tip = "Cartela de linhas em uso. Trocar aqui não muda as cores já usadas; para isso use Trocar cores para outra cartela.";
+    let all = charts::all();
+    let mut chart = charts::current();
+    let mut switched: Option<String> = None;
+    ui.horizontal(|ui| {
+        ui.label("Cartela:").on_hover_text(tip);
+        egui::ComboBox::from_id_salt((id_salt, "chart"))
+            .selected_text(chart.nome.as_str())
+            .width((ui.available_width() - 8.0).clamp(120.0, 220.0))
+            .show_ui(ui, |ui| {
+                for ch in &all {
+                    if ui.selectable_label(ch.id == chart.id, ch.nome.as_str()).clicked() && ch.id != chart.id {
+                        switched = Some(ch.id.clone());
+                    }
+                }
+            })
+            .response
+            .on_hover_text(tip);
+    });
+    if let Some(id) = switched {
+        if let Ok(ch) = charts::set_current(&id) {
+            save_setting("cartela", ch.id.as_str());
+            chart = ch;
+        }
+    }
+    ui.add_space(4.0);
+    let cur_rgb = threads::rgb(cur);
+    let is_classic = chart.id == "classica";
+    if let Some(v) = rects_out.as_deref_mut() {
+        v.clear();
+    }
+    let mut picked: Option<Result<u8, String>> = None;
+    egui::ScrollArea::vertical()
+        .id_salt((id_salt, "swatches"))
+        .max_height(220.0)
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            if chart.linhas.is_empty() {
+                ui.label(RichText::new("Esta cartela não tem cores.").small().weak());
+                return;
+            }
+            ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+            ui.horizontal_wrapped(|ui| {
+                for (i, entry) in chart.linhas.iter().enumerate() {
+                    let (rect, resp) = ui.allocate_exact_size(egui::vec2(24.0, 24.0), Sense::click());
+                    if let Some(v) = rects_out.as_deref_mut() {
+                        v.push(rect);
+                    }
+                    let col = Color32::from_rgb(entry.rgb[0], entry.rgb[1], entry.rgb[2]);
+                    ui.painter().rect_filled(rect, 2.0, col);
+                    let selected = if is_classic {
+                        entry.codigo.parse::<u8>().ok() == Some(cur)
+                    } else {
+                        entry.rgb == cur_rgb
+                    };
+                    let st = if selected {
+                        Stroke::new(2.5, SEL_BLUE)
+                    } else {
+                        Stroke::new(1.0, Color32::from_gray(150))
+                    };
+                    ui.painter().rect_stroke(rect, 2.0, st, StrokeKind::Inside);
+                    let hover = chart_entry_label(&chart.id, entry);
+                    if resp.on_hover_text(hover).clicked() {
+                        picked = Some(charts::slot_for_entry(&chart, i));
+                    }
+                }
+            });
+        });
+    picked
+}
+
 struct Shot {
     path: PathBuf,
     frame: u32,
@@ -1362,6 +1622,11 @@ pub struct App {
     trace_dlg: Option<TraceDlg>,
     colors_dlg: Option<ColorsDlg>,
     batch: BatchDlg,
+    charts_dlg: ChartsDlg,
+    swap_dlg: SwapChartDlg,
+    export_chart: Option<charts::Chart>,
+    tecido: Tecido,
+    maquina: String,
     scan_rx: Option<std::sync::mpsc::Receiver<Result<PathBuf, String>>>,
     template: Option<Template>,
     fonts: Vec<PathBuf>,
@@ -1530,6 +1795,8 @@ pub struct App {
     scan_override: Option<Option<scan::ScanTool>>,
     #[cfg(test)]
     clip_override: Option<Option<image::RgbaImage>>,
+    #[cfg(test)]
+    palette_rects: Vec<Rect>,
 }
 
 /// The AI prompt panel: which agent, its command templates and the request.
@@ -1812,6 +2079,14 @@ impl App {
             .or_else(|| fonts.iter().position(|p| p.to_string_lossy().to_lowercase().contains("sans")))
             .unwrap_or(0);
         let settings = load_settings();
+        if let Some(id) = settings.get("cartela").and_then(|v| v.as_str()) {
+            let _ = charts::set_current(id);
+        }
+        let maquina_id = settings
+            .get("maquina")
+            .and_then(|v| v.as_str())
+            .map(|id| maquina(id).id.to_string())
+            .unwrap_or_else(|| "qualquer".to_string());
         let agent_on = screenshot.is_none() && settings.get("agente").and_then(|v| v.as_bool()).unwrap_or(false);
         let default_hoop = load_hoop(&settings);
         let default_trims = load_trims(&settings);
@@ -1876,6 +2151,11 @@ impl App {
             trace_dlg: None,
             colors_dlg: None,
             batch: BatchDlg::default(),
+            charts_dlg: ChartsDlg::default(),
+            swap_dlg: SwapChartDlg::default(),
+            export_chart: None,
+            tecido: Tecido::Medio,
+            maquina: maquina_id,
             scan_rx: None,
             template: None,
             fonts,
@@ -1983,6 +2263,8 @@ impl App {
             scan_override: None,
             #[cfg(test)]
             clip_override: None,
+            #[cfg(test)]
+            palette_rects: Vec::new(),
         };
         app.calib_measured = calib_bar_mm(app.units);
         if agent_on {
@@ -2079,6 +2361,15 @@ impl App {
                 }
                 app.batch.cached_folder = None;
             }
+            if v.contains("cartelas") {
+                app.open_charts_window(Some(charts::DEFAULT_ID));
+            }
+            if v.contains("trocarcartela") {
+                app.open_swap_window(Some(charts::DEFAULT_ID));
+            }
+            if v.contains("paletacor") {
+                app.side = Side::Color;
+            }
             app.ai.check_programs();
         }
         if let Ok(path) = std::env::var("OPENSTITCH_FUNDO") {
@@ -2148,12 +2439,27 @@ impl App {
         let old = self.items.clone();
         let old_guides = self.guides.clone();
         let old_trims = self.trims;
+        let old_tecido = self.tecido;
+        let old_maquina = self.maquina.clone();
+        let old_chart = charts::current().id;
         let mut srv = crate::mcp::Server::with_doc(std::mem::take(&mut self.items), self.hoop, self.doc_name.clone());
         srv.guides = self.guides.clone();
         srv.trims = self.trims;
+        srv.tecido = self.tecido;
+        srv.maquina = self.maquina.clone();
         let res = srv.call_result(name, args);
         self.guides = std::mem::take(&mut srv.guides);
         self.trims = srv.trims.clamped();
+        self.tecido = srv.tecido;
+        self.cache.set_tecido(self.tecido);
+        self.maquina = maquina(&srv.maquina).id.to_string();
+        if self.maquina != old_maquina {
+            save_setting("maquina", self.maquina.as_str());
+        }
+        let new_chart = charts::current().id;
+        if new_chart != old_chart {
+            save_setting("cartela", new_chart.as_str());
+        }
         let (items, hoop, doc_name) = srv.into_doc();
         if sig(&items) != before || hoop != self.hoop || doc_name != self.doc_name {
             self.items = old;
@@ -2171,7 +2477,7 @@ impl App {
             self.changed();
         } else {
             self.items = items;
-            if self.trims != old_trims || self.guides != old_guides {
+            if self.trims != old_trims || self.guides != old_guides || self.tecido != old_tecido {
                 self.changed();
             }
         }
@@ -2214,6 +2520,8 @@ impl App {
             items: self.items.clone(),
             guias: self.guides.clone(),
             cortes: self.trims,
+            linhas: threads::custom_used(&charts::used_colors(&self.items)),
+            tecido: self.tecido,
         }
     }
 
@@ -2253,6 +2561,9 @@ impl App {
             self.undo.clear();
             self.redo.clear();
         }
+        threads::load_project(&copy.projeto.linhas);
+        self.tecido = copy.projeto.tecido;
+        self.cache.set_tecido(self.tecido);
         self.items = copy.projeto.items;
         for it in &mut self.items {
             it.touch();
@@ -2985,6 +3296,8 @@ impl App {
         self.project_path = None;
         self.guides = RulerGuides::default();
         self.trims = self.default_trims;
+        self.tecido = Tecido::Medio;
+        self.cache.set_tecido(self.tecido);
         if self.hoop != self.default_hoop {
             self.hoop = self.default_hoop;
             self.fit_pending = true;
@@ -2999,6 +3312,7 @@ impl App {
         if !self.dirty {
             return;
         }
+        self.cache.set_tecido(self.tecido);
         self.runs = stitch::build_runs(&self.items, &mut self.cache, &self.trims);
         self.stream = stitch::to_stream(&self.runs);
         self.cuts = render::cut_points(&self.stream);
@@ -3249,6 +3563,9 @@ impl App {
             "bordado" | "json" => match serde_json::from_slice::<Project>(&data) {
                 Ok(p) => {
                     self.checkpoint();
+                    threads::load_project(&p.linhas);
+                    self.tecido = p.tecido;
+                    self.cache.set_tecido(self.tecido);
                     self.items = p.items;
                     for it in &mut self.items {
                         it.touch();
@@ -4348,6 +4665,8 @@ impl eframe::App for App {
         self.draw_floating_and_overlays(&ctx);
 
         self.dialogs(&ctx);
+        self.charts_window(&ctx);
+        self.swap_chart_window(&ctx);
         self.batch_window(&ctx);
         self.arrange_window(&ctx);
         self.settings_window(&ctx);
@@ -4755,10 +5074,29 @@ impl App {
 
                 ui.heading("Novo desenho");
                 ui.horizontal(|ui| {
+                    ui.label("Tipo de máquina:");
+                    let m = maquina(&self.maquina);
+                    egui::ComboBox::from_id_salt("maquina")
+                        .selected_text(m.nome)
+                        .width(220.0)
+                        .show_ui(ui, |ui| {
+                            for opt in &MAQUINAS {
+                                if ui.selectable_label(m.id == opt.id, opt.nome).on_hover_text(opt.dica).clicked() {
+                                    self.maquina = opt.id.to_string();
+                                    save_setting("maquina", opt.id);
+                                }
+                            }
+                        })
+                        .response
+                        .on_hover_text(m.dica);
+                });
+                ui.label(RichText::new(maquina(&self.maquina).dica).small().weak());
+                ui.horizontal(|ui| {
                     ui.label("Bastidor padrão:");
                     let cur = HOOPS.iter().find(|h| h.1 == self.default_hoop.w && h.2 == self.default_hoop.h).map(|h| h.0.to_string()).unwrap_or_else(|| format!("{} × {} mm", self.default_hoop.w, self.default_hoop.h));
+                    let hoops = hoops_for(&self.maquina);
                     egui::ComboBox::from_id_salt("default_hoop").selected_text(cur).width(150.0).show_ui(ui, |ui| {
-                        for h in HOOPS {
+                        for h in hoops {
                             if ui.selectable_label(self.default_hoop.w == h.1 && self.default_hoop.h == h.2, h.0).clicked() {
                                 self.default_hoop = Hoop { w: h.1, h: h.2 };
                                 save_setting("bastidor_padrao", serde_json::json!([h.1, h.2]));
@@ -4766,6 +5104,9 @@ impl App {
                         }
                     });
                 });
+                if !hoop_fits(maquina(&self.maquina), self.default_hoop.w, self.default_hoop.h) {
+                    ui.label(RichText::new("Este bastidor é maior que a máquina escolhida.").small().color(Color32::from_rgb(220, 140, 40)));
+                }
                 ui.label(RichText::new("Vale para Arquivo → Novo e para quando o programa abrir.").small().weak());
                 if ui.checkbox(&mut self.show_welcome, "Mostrar a tela de início ao abrir").changed() {
                     save_setting("inicio", self.show_welcome);
@@ -5523,6 +5864,22 @@ impl App {
                         ui.close();
                     }
                     ui.separator();
+                    if ui
+                        .button("Cartelas de linha…")
+                        .on_hover_text("Escolher, criar, editar, importar e exportar cartelas de cores de linha.")
+                        .clicked()
+                    {
+                        self.open_charts_window(None);
+                        ui.close();
+                    }
+                    if ui
+                        .button("Trocar cores para outra cartela…")
+                        .on_hover_text("Troca cada cor do desenho pela mais parecida de outra cartela.")
+                        .clicked()
+                    {
+                        self.open_swap_window(None);
+                        ui.close();
+                    }
                     if ui.add(egui::Button::new("⚙ Configurações…").shortcut_text(self.shortcut_text(Action::Settings))).clicked() {
                         self.run_action(Action::Settings);
                         ui.close();
@@ -6027,8 +6384,11 @@ impl App {
                 });
             });
         });
-        group(ui, "Bastidor", |ui| {
-            self.hoop_combo(ui);
+        group(ui, "Bastidor e tecido", |ui| {
+            ui.vertical(|ui| {
+                self.hoop_combo(ui);
+                self.tecido_row(ui, "ribbon_tecido");
+            });
         });
     }
 
@@ -6038,8 +6398,9 @@ impl App {
             .find(|h| h.1 == self.hoop.w && h.2 == self.hoop.h)
             .map(|h| h.0.to_string())
             .unwrap_or_else(|| format!("{} × {} mm", self.hoop.w, self.hoop.h));
+        let hoops = hoops_for(&self.maquina);
         egui::ComboBox::from_id_salt("hoop").selected_text(cur).width(124.0).show_ui(ui, |ui| {
-            for h in HOOPS {
+            for h in hoops {
                 if ui.selectable_label(self.hoop.w == h.1 && self.hoop.h == h.2, h.0).clicked() {
                     if self.hoop.w != h.1 || self.hoop.h != h.2 {
                         self.hoop = Hoop { w: h.1, h: h.2 };
@@ -6049,6 +6410,42 @@ impl App {
                 }
             }
         });
+        if !hoop_fits(maquina(&self.maquina), self.hoop.w, self.hoop.h) {
+            ui.label(RichText::new("Este bastidor é maior que a máquina escolhida.").small().color(Color32::from_rgb(220, 140, 40)));
+        }
+    }
+
+    fn tecido_row(&mut self, ui: &mut egui::Ui, id_salt: &str) {
+        let general_tip = "Tipo de tecido: ajusta densidade, base e compensação de todos os objetos ao gerar os pontos.";
+        let mut picked: Option<Tecido> = None;
+        ui.horizontal(|ui| {
+            ui.label("Tecido").on_hover_text(general_tip);
+            egui::ComboBox::from_id_salt(id_salt)
+                .selected_text(self.tecido.nome())
+                .width(78.0)
+                .show_ui(ui, |ui| {
+                    for t in Tecido::ALL {
+                        if ui.selectable_label(self.tecido == t, t.nome()).on_hover_text(t.dica()).clicked() {
+                            picked = Some(t);
+                        }
+                    }
+                })
+                .response
+                .on_hover_text(general_tip);
+        });
+        if let Some(t) = picked {
+            self.set_tecido(t);
+        }
+    }
+
+    fn set_tecido(&mut self, t: Tecido) {
+        if self.tecido != t {
+            self.tecido = t;
+            self.cache.set_tecido(t);
+            self.changed();
+            self.rebuild();
+            self.status = format!("Tecido: {}", t.nome());
+        }
     }
 
     fn tab_arrange(&mut self, ui: &mut egui::Ui) {
@@ -6577,8 +6974,9 @@ impl App {
                         .find(|h| h.1 == self.welcome_hoop.w && h.2 == self.welcome_hoop.h)
                         .map(|h| h.0.to_string())
                         .unwrap_or_else(|| format!("{} × {} mm", self.welcome_hoop.w, self.welcome_hoop.h));
+                    let hoops = hoops_for(&self.maquina);
                     egui::ComboBox::from_id_salt("welcome_hoop").selected_text(cur).width(160.0).show_ui(ui, |ui| {
-                        for h in HOOPS {
+                        for h in hoops {
                             if ui.selectable_label(self.welcome_hoop.w == h.1 && self.welcome_hoop.h == h.2, h.0).clicked() {
                                 self.welcome_hoop = Hoop { w: h.1, h: h.2 };
                             }
@@ -6586,6 +6984,9 @@ impl App {
                     });
                     ui.label(RichText::new("(para o desenho em branco)").small().weak());
                 });
+                if !hoop_fits(maquina(&self.maquina), self.welcome_hoop.w, self.welcome_hoop.h) {
+                    ui.label(RichText::new("Este bastidor é maior que a máquina escolhida.").small().color(Color32::from_rgb(220, 140, 40)));
+                }
                 ui.add_space(6.0);
 
                 egui::Grid::new("welcome_actions").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
@@ -7324,7 +7725,7 @@ impl App {
                                     ui.painter().rect_filled(r, 3.0, c32(c));
                                     ui.painter().rect_stroke(r, 3.0, Stroke::new(1.0, Color32::from_gray(130)), StrokeKind::Inside);
                                     ui.vertical(|ui| {
-                                        ui.add(egui::Label::new(RichText::new(format!("{:03} {}", c, threads::name(c))).size(12.0)).selectable(false));
+                                        ui.add(egui::Label::new(RichText::new(threads::label(c)).size(12.0)).selectable(false));
                                         let lbl = if count == 1 { "1 objeto".to_string() } else { format!("{count} objetos") };
                                         ui.add(egui::Label::new(RichText::new(lbl).small().weak()).selectable(false));
                                     });
@@ -7365,7 +7766,7 @@ impl App {
         }
         if let Some(OrderDrag::Color(drag_c)) = self.order_drag {
             ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
-            Self::draw_drag_badge(&ctx, threads::name(drag_c));
+            Self::draw_drag_badge(&ctx, &threads::name(drag_c));
             if drag_start.is_none() && ctx.input(|x| x.pointer.any_released() || !x.pointer.any_down()) {
                 self.order_drag = None;
                 if let Some(slot) = drop_at {
@@ -7435,53 +7836,48 @@ impl App {
             }
         };
         ui.add_space(4.0);
-        ui.label("Tabela de linhas: PEC (64 cores)");
         ui.horizontal(|ui| {
             let (r, _) = ui.allocate_exact_size(egui::vec2(28.0, 36.0), Sense::hover());
             ui.painter().rect_filled(r, 4.0, c32(cur));
             ui.vertical(|ui| {
-                ui.label(RichText::new(format!("{:03}", cur)).strong());
-                ui.label(threads::name(cur));
+                let l = threads::linha(cur);
+                ui.label(RichText::new(threads::code(cur)).strong());
+                ui.label(l.nome.as_str());
+                ui.label(RichText::new(l.cartela.as_str()).small().weak());
             });
         });
         ui.separator();
-        let mut pick: Option<u8> = None;
-        egui::Grid::new("palette").spacing(egui::vec2(4.0, 4.0)).show(ui, |ui| {
-            for i in 1..=64u8 {
-                let (rect, resp) = ui.allocate_exact_size(egui::vec2(24.0, 24.0), Sense::click());
-                ui.painter().rect_filled(rect, 2.0, c32(i));
-                let st = if i == cur { Stroke::new(2.5, SEL_BLUE) } else { Stroke::new(1.0, Color32::from_gray(150)) };
-                ui.painter().rect_stroke(rect, 2.0, st, StrokeKind::Inside);
-                if resp.on_hover_text(format!("{:03} {}", i, threads::name(i))).clicked() {
-                    pick = Some(i);
-                }
-                if i % 8 == 0 {
-                    ui.end_row();
-                }
-            }
-        });
-        if let Some(c) = pick {
-            if let Some(si) = stitch_sel {
-                self.checkpoint();
-                if let Body::Stitches(runs) = &mut self.items[si].body {
-                    if let Some(r) = runs.get_mut(self.run_pick) {
-                        r.color = c;
+        #[cfg(test)]
+        let pick_res = draw_chart_picker(ui, "palette", cur, Some(&mut self.palette_rects));
+        #[cfg(not(test))]
+        let pick_res = draw_chart_picker(ui, "palette", cur, None);
+        if let Some(res) = pick_res {
+            match res {
+                Ok(c) => {
+                    if let Some(si) = stitch_sel {
+                        self.checkpoint();
+                        if let Body::Stitches(runs) = &mut self.items[si].body {
+                            if let Some(r) = runs.get_mut(self.run_pick) {
+                                r.color = c;
+                            }
+                        }
+                        self.items[si].touch();
+                        self.changed();
+                    } else {
+                        let old = shapes.first().and_then(|i| shape_sew(&self.items, *i)).unwrap_or_else(|| self.defaults.clone());
+                        let mut new = old.clone();
+                        if self.target == Target::Line {
+                            new.line_color = c;
+                            if new.line == LineKind::None && !shapes.is_empty() {
+                                new.line = LineKind::Running;
+                            }
+                        } else {
+                            new.fill_color = c;
+                        }
+                        self.apply_sewing(&old, &new, true);
                     }
                 }
-                self.items[si].touch();
-                self.changed();
-            } else {
-                let old = shapes.first().and_then(|i| shape_sew(&self.items, *i)).unwrap_or_else(|| self.defaults.clone());
-                let mut new = old.clone();
-                if self.target == Target::Line {
-                    new.line_color = c;
-                    if new.line == LineKind::None && !shapes.is_empty() {
-                        new.line = LineKind::Running;
-                    }
-                } else {
-                    new.fill_color = c;
-                }
-                self.apply_sewing(&old, &new, true);
+                Err(e) => self.status = e,
             }
         }
     }
@@ -7525,7 +7921,7 @@ impl App {
                     let (r, resp) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), Sense::click());
                     ui.painter().rect_filled(r, 3.0, c32(col));
                     ui.painter().rect_stroke(r, 3.0, Stroke::new(1.0, Color32::from_gray(130)), StrokeKind::Inside);
-                    let text = format!("{:03} {}", col, threads::name(col));
+                    let text = threads::label(col);
                     let btn = ui.add(egui::Button::new(text).frame(false)).on_hover_text("Clique para trocar a cor");
                     resp.on_hover_text("Clique para trocar a cor").clicked() || btn.clicked()
                 })
@@ -7916,6 +8312,8 @@ impl App {
                     self.batch.report = None;
                     self.batch.error = None;
                 }
+                Purpose::ImportChart => self.import_chart_file(&path),
+                Purpose::ExportChart => self.export_chart_file(&path),
                 purpose => self.save_to(purpose, path),
             }
         }
@@ -7994,12 +8392,675 @@ impl App {
                         self.edits += 1;
                     }
                 });
+                self.tecido_row(ui, "dlg_tecido");
                 ui.label("Nome do bordado (gravado no PES):");
                 if ui.text_edit_singleline(&mut self.doc_name).changed() {
                     self.edits += 1;
                 }
             });
             self.design_dlg = open;
+        }
+    }
+
+    fn set_chart(&mut self, key: &str) -> Result<charts::Chart, String> {
+        let c = charts::set_current(key)?;
+        save_setting("cartela", c.id.as_str());
+        Ok(c)
+    }
+
+    fn open_charts_window(&mut self, select_id: Option<&str>) {
+        let list = charts::all();
+        let want = select_id.map(String::from).unwrap_or_else(|| charts::current().id);
+        let chosen = list.iter().find(|c| c.id == want).or_else(|| list.first()).cloned();
+        self.charts_dlg.open = true;
+        self.charts_dlg.delete_confirm = None;
+        self.charts_dlg.msg.clear();
+        self.charts_dlg.msg_err = false;
+        self.charts_dlg.dirty = false;
+        if let Some(ch) = chosen {
+            self.charts_dlg.selected_id = ch.id.clone();
+            self.charts_dlg.edit_orig_id = ch.id.clone();
+            self.charts_dlg.edit = Some(ch);
+        } else {
+            self.charts_dlg.selected_id.clear();
+            self.charts_dlg.edit_orig_id.clear();
+            self.charts_dlg.edit = None;
+        }
+    }
+
+    fn open_swap_window(&mut self, target_id: Option<&str>) {
+        self.swap_dlg.open = true;
+        self.swap_dlg.target_id = target_id.map(String::from).unwrap_or_else(|| charts::current().id);
+        self.swap_dlg.result.clear();
+        self.swap_dlg.result_err = false;
+    }
+
+    fn import_chart_file(&mut self, path: &Path) {
+        match charts::import_file(path) {
+            Ok(ch) => {
+                let n = ch.linhas.len();
+                let msg = if n == 1 {
+                    format!("Cartela \"{}\" importada (1 cor).", ch.nome)
+                } else {
+                    format!("Cartela \"{}\" importada ({n} cores).", ch.nome)
+                };
+                self.charts_dlg.selected_id = ch.id.clone();
+                self.charts_dlg.edit_orig_id = ch.id.clone();
+                self.charts_dlg.edit = Some(ch);
+                self.charts_dlg.dirty = false;
+                self.charts_dlg.delete_confirm = None;
+                self.charts_dlg.msg = msg.clone();
+                self.charts_dlg.msg_err = false;
+                self.status = msg;
+            }
+            Err(e) => {
+                self.charts_dlg.msg = e.clone();
+                self.charts_dlg.msg_err = true;
+                self.status = format!("Erro ao importar cartela: {e}");
+            }
+        }
+    }
+
+    fn export_chart_file(&mut self, path: &Path) {
+        let Some(ch) = self.export_chart.take() else { return };
+        let csv = charts::to_csv(&ch);
+        match std::fs::write(path, csv) {
+            Ok(()) => {
+                let msg = format!("Cartela \"{}\" exportada em {}.", ch.nome, path.display());
+                self.charts_dlg.msg = msg.clone();
+                self.charts_dlg.msg_err = false;
+                self.status = msg;
+            }
+            Err(e) => {
+                let msg = format!("Erro ao exportar cartela: {e}");
+                self.charts_dlg.msg = msg.clone();
+                self.charts_dlg.msg_err = true;
+                self.status = msg;
+            }
+        }
+    }
+
+    fn charts_window(&mut self, ctx: &egui::Context) {
+        if !self.charts_dlg.open {
+            return;
+        }
+        let list = charts::all();
+        let cur_id = charts::current().id;
+        if self.charts_dlg.selected_id.is_empty() || !list.iter().any(|c| c.id == self.charts_dlg.selected_id) {
+            if let Some(ch) = list.iter().find(|c| c.id == cur_id).or_else(|| list.first()).cloned() {
+                self.charts_dlg.selected_id = ch.id.clone();
+                self.charts_dlg.edit_orig_id = ch.id.clone();
+                self.charts_dlg.edit = Some(ch);
+                self.charts_dlg.dirty = false;
+                self.charts_dlg.delete_confirm = None;
+            }
+        } else if self.charts_dlg.edit.is_none() {
+            if let Some(ch) = list.iter().find(|c| c.id == self.charts_dlg.selected_id).cloned() {
+                self.charts_dlg.edit_orig_id = ch.id.clone();
+                self.charts_dlg.edit = Some(ch);
+                self.charts_dlg.dirty = false;
+            }
+        }
+
+        let mut open = true;
+        let mut select_chart: Option<charts::Chart> = None;
+        let mut use_id: Option<String> = None;
+        let mut open_swap: Option<String> = None;
+        let mut do_new = false;
+        let mut do_delete: Option<String> = None;
+        let mut do_import = false;
+        let mut do_export = false;
+        let mut do_save = false;
+
+        egui::Window::new("Cartelas de linha")
+            .open(&mut open)
+            .default_size([780.0, 520.0])
+            .resizable(true)
+            .collapsible(false)
+            .show(ctx, |ui| {
+                let selected_id = self.charts_dlg.selected_id.clone();
+                let selected_fixa = self.charts_dlg.edit.as_ref().map_or(true, |c| c.fixa);
+                ui.horizontal_top(|ui| {
+                    ui.vertical(|ui| {
+                        ui.set_width(235.0);
+                        ui.label(RichText::new("Cartelas").strong());
+                        egui::ScrollArea::vertical()
+                            .id_salt("charts_list_scroll")
+                            .max_height(250.0)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                for ch in &list {
+                                    let mut label = ch.nome.clone();
+                                    if ch.fixa {
+                                        label.push_str(" (do programa)");
+                                    }
+                                    if ch.id == cur_id {
+                                        label.push_str(" ✔ em uso");
+                                    }
+                                    let is_sel = selected_id == ch.id;
+                                    if ui.selectable_label(is_sel, label).clicked() && !is_sel {
+                                        select_chart = Some(ch.clone());
+                                    }
+                                }
+                            });
+                        ui.add_space(6.0);
+                        ui.separator();
+                        let bw = egui::vec2(225.0, 0.0);
+                        if ui
+                            .add_enabled(!selected_id.is_empty() && selected_id != cur_id, egui::Button::new("Usar esta cartela").min_size(bw))
+                            .on_hover_text("Define esta cartela como a cartela em uso nos seletores de cor.")
+                            .clicked()
+                        {
+                            use_id = Some(selected_id.clone());
+                        }
+                        if ui
+                            .add(egui::Button::new("Trocar cores para outra cartela…").min_size(bw))
+                            .on_hover_text("Troca cada cor do desenho pela mais parecida de outra cartela.")
+                            .clicked()
+                        {
+                            open_swap = Some(selected_id.clone());
+                        }
+                        if ui
+                            .add_enabled(!selected_id.is_empty(), egui::Button::new("Nova cartela").min_size(bw))
+                            .on_hover_text("Cria uma nova cartela editável copiando a cartela selecionada.")
+                            .clicked()
+                        {
+                            do_new = true;
+                        }
+                        let confirming = !selected_fixa && self.charts_dlg.delete_confirm.as_deref() == Some(selected_id.as_str());
+                        if confirming {
+                            ui.horizontal(|ui| {
+                                let btn = egui::Button::new(RichText::new("Apagar de vez?").color(Color32::WHITE))
+                                    .fill(Color32::from_rgb(190, 50, 50));
+                                if ui.add(btn).on_hover_text("Confirma a exclusão permanente desta cartela.").clicked() {
+                                    do_delete = Some(selected_id.clone());
+                                }
+                                if ui.button("Cancelar").on_hover_text("Cancela a exclusão da cartela.").clicked() {
+                                    self.charts_dlg.delete_confirm = None;
+                                }
+                            });
+                        } else if ui
+                            .add_enabled(!selected_fixa && !selected_id.is_empty(), egui::Button::new("Apagar cartela").min_size(bw))
+                            .on_hover_text("Apaga a cartela selecionada (somente cartelas criadas ou importadas por você).")
+                            .clicked()
+                        {
+                            self.charts_dlg.delete_confirm = Some(selected_id.clone());
+                        }
+                        ui.separator();
+                        if ui
+                            .add(egui::Button::new("Importar CSV…").min_size(bw))
+                            .on_hover_text("Importa uma cartela de linhas a partir de um arquivo CSV.")
+                            .clicked()
+                        {
+                            do_import = true;
+                        }
+                        if ui
+                            .add_enabled(self.charts_dlg.edit.is_some(), egui::Button::new("Exportar CSV…").min_size(bw))
+                            .on_hover_text("Exporta a cartela selecionada para um arquivo CSV.")
+                            .clicked()
+                        {
+                            do_export = true;
+                        }
+                    });
+
+                    ui.separator();
+
+                    ui.vertical(|ui| {
+                        if !self.charts_dlg.msg.is_empty() {
+                            let col = if self.charts_dlg.msg_err {
+                                Color32::from_rgb(220, 80, 70)
+                            } else {
+                                Color32::from_rgb(40, 170, 70)
+                            };
+                            ui.add(egui::Label::new(RichText::new(&self.charts_dlg.msg).small().color(col)).wrap());
+                            ui.add_space(4.0);
+                        }
+                        let mut made_dirty = false;
+                        if let Some(ch) = &mut self.charts_dlg.edit {
+                            let count_txt = if ch.linhas.len() == 1 {
+                                "1 cor".to_string()
+                            } else {
+                                format!("{} cores", ch.linhas.len())
+                            };
+                            if ch.fixa {
+                                ui.horizontal(|ui| {
+                                    ui.heading(ch.nome.as_str());
+                                    ui.label(RichText::new("(do programa)").weak());
+                                });
+                                ui.label(RichText::new(format!("Origem: {} · {count_txt}", ch.origem)).small().weak());
+                                ui.separator();
+                                egui::ScrollArea::vertical()
+                                    .id_salt("chart_readonly_table")
+                                    .max_height(380.0)
+                                    .auto_shrink([false, false])
+                                    .show(ui, |ui| {
+                                        egui::Grid::new("chart_ro_grid").num_columns(3).striped(true).spacing([10.0, 4.0]).show(ui, |ui| {
+                                            ui.label(RichText::new("Cor").strong());
+                                            ui.label(RichText::new("Código").strong());
+                                            ui.label(RichText::new("Nome").strong());
+                                            ui.end_row();
+                                            for l in &ch.linhas {
+                                                let (r, _) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), Sense::hover());
+                                                let col = Color32::from_rgb(l.rgb[0], l.rgb[1], l.rgb[2]);
+                                                ui.painter().rect_filled(r, 3.0, col);
+                                                ui.painter().rect_stroke(r, 3.0, Stroke::new(1.0, Color32::from_gray(130)), StrokeKind::Inside);
+                                                ui.label(l.codigo.as_str());
+                                                ui.label(l.nome.as_str());
+                                                ui.end_row();
+                                            }
+                                        });
+                                    });
+                            } else {
+                                egui::Grid::new("chart_meta_grid").num_columns(2).spacing([8.0, 4.0]).show(ui, |ui| {
+                                    ui.label("Nome:");
+                                    if ui.add(egui::TextEdit::singleline(&mut ch.nome).desired_width(280.0)).changed() {
+                                        made_dirty = true;
+                                    }
+                                    ui.end_row();
+                                    ui.label("Origem:");
+                                    if ui.add(egui::TextEdit::singleline(&mut ch.origem).desired_width(280.0)).changed() {
+                                        made_dirty = true;
+                                    }
+                                    ui.end_row();
+                                });
+                                let info = if self.charts_dlg.dirty || made_dirty {
+                                    format!("{count_txt} · alterações não salvas")
+                                } else {
+                                    count_txt
+                                };
+                                ui.label(RichText::new(info).small().weak());
+                                ui.separator();
+                                let mut remove_row: Option<usize> = None;
+                                egui::ScrollArea::vertical()
+                                    .id_salt("chart_edit_table")
+                                    .max_height(300.0)
+                                    .auto_shrink([false, false])
+                                    .show(ui, |ui| {
+                                        egui::Grid::new("chart_edit_grid").num_columns(5).striped(true).spacing([8.0, 4.0]).show(ui, |ui| {
+                                            ui.label(RichText::new("Cor").strong());
+                                            ui.label(RichText::new("Código").strong());
+                                            ui.label(RichText::new("Nome").strong());
+                                            ui.label(RichText::new("Alterar").strong());
+                                            ui.label("");
+                                            ui.end_row();
+                                            for (idx, l) in ch.linhas.iter_mut().enumerate() {
+                                                let (r, _) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), Sense::hover());
+                                                let col = Color32::from_rgb(l.rgb[0], l.rgb[1], l.rgb[2]);
+                                                ui.painter().rect_filled(r, 3.0, col);
+                                                ui.painter().rect_stroke(r, 3.0, Stroke::new(1.0, Color32::from_gray(130)), StrokeKind::Inside);
+                                                if ui.add(egui::TextEdit::singleline(&mut l.codigo).desired_width(72.0)).changed() {
+                                                    made_dirty = true;
+                                                }
+                                                if ui.add(egui::TextEdit::singleline(&mut l.nome).desired_width(170.0)).changed() {
+                                                    made_dirty = true;
+                                                }
+                                                if ui.color_edit_button_srgb(&mut l.rgb).on_hover_text("Escolher a cor desta linha.").changed() {
+                                                    made_dirty = true;
+                                                }
+                                                if ui.button("Apagar").on_hover_text("Remove esta cor da cartela.").clicked() {
+                                                    remove_row = Some(idx);
+                                                }
+                                                ui.end_row();
+                                            }
+                                        });
+                                    });
+                                if let Some(idx) = remove_row {
+                                    if idx < ch.linhas.len() {
+                                        ch.linhas.remove(idx);
+                                        made_dirty = true;
+                                    }
+                                }
+                                ui.add_space(6.0);
+                                ui.horizontal(|ui| {
+                                    if ui
+                                        .button("+ Adicionar cor")
+                                        .on_hover_text("Adiciona uma nova cor ao final da cartela.")
+                                        .clicked()
+                                    {
+                                        let codigo = next_free_code(&ch.linhas);
+                                        ch.linhas.push(threads::Linha {
+                                            cartela: ch.nome.clone(),
+                                            codigo,
+                                            nome: "Nova cor".into(),
+                                            rgb: [160, 160, 160],
+                                        });
+                                        made_dirty = true;
+                                    }
+                                    if ui
+                                        .button(RichText::new("Salvar").strong())
+                                        .on_hover_text("Salva as alterações desta cartela.")
+                                        .clicked()
+                                    {
+                                        do_save = true;
+                                    }
+                                });
+                            }
+                        }
+                        if made_dirty {
+                            self.charts_dlg.dirty = true;
+                        }
+                    });
+                });
+            });
+
+        if let Some(ch) = select_chart {
+            self.charts_dlg.selected_id = ch.id.clone();
+            self.charts_dlg.edit_orig_id = ch.id.clone();
+            self.charts_dlg.edit = Some(ch);
+            self.charts_dlg.dirty = false;
+            self.charts_dlg.delete_confirm = None;
+            self.charts_dlg.msg.clear();
+            self.charts_dlg.msg_err = false;
+        }
+        if let Some(id) = use_id {
+            match self.set_chart(&id) {
+                Ok(ch) => {
+                    let msg = format!("Cartela em uso: {}.", ch.nome);
+                    self.charts_dlg.msg = msg.clone();
+                    self.charts_dlg.msg_err = false;
+                    self.status = msg;
+                }
+                Err(e) => {
+                    self.charts_dlg.msg = e.clone();
+                    self.charts_dlg.msg_err = true;
+                    self.status = e;
+                }
+            }
+        }
+        if let Some(id) = open_swap {
+            self.open_swap_window(Some(&id));
+        }
+        if do_new {
+            if let Some(src) = self.charts_dlg.edit.clone().or_else(|| list.iter().find(|c| c.id == self.charts_dlg.selected_id).cloned()) {
+                let nome = unique_chart_name("Minha cartela", &list);
+                let id = charts::slug(&nome);
+                let mut linhas = src.linhas;
+                for l in &mut linhas {
+                    l.cartela = nome.clone();
+                }
+                let new_chart = charts::Chart {
+                    id: id.clone(),
+                    nome: nome.clone(),
+                    origem: "Criada no OpenStitch".into(),
+                    fixa: false,
+                    linhas,
+                };
+                match charts::save_user(&new_chart) {
+                    Ok(_) => {
+                        let msg = format!("Nova cartela \"{nome}\" criada.");
+                        self.charts_dlg.selected_id = id.clone();
+                        self.charts_dlg.edit_orig_id = id;
+                        self.charts_dlg.edit = Some(new_chart);
+                        self.charts_dlg.dirty = false;
+                        self.charts_dlg.delete_confirm = None;
+                        self.charts_dlg.msg = msg.clone();
+                        self.charts_dlg.msg_err = false;
+                        self.status = msg;
+                    }
+                    Err(e) => {
+                        self.charts_dlg.msg = e.clone();
+                        self.charts_dlg.msg_err = true;
+                        self.status = e;
+                    }
+                }
+            }
+        }
+        if let Some(del_id) = do_delete {
+            match charts::delete_user(&del_id) {
+                Ok(()) => {
+                    if cur_id == del_id {
+                        let _ = self.set_chart(charts::DEFAULT_ID);
+                    }
+                    let next_list = charts::all();
+                    let next = next_list
+                        .iter()
+                        .find(|c| c.id == charts::current().id)
+                        .or_else(|| next_list.first())
+                        .cloned();
+                    if let Some(c) = next {
+                        self.charts_dlg.selected_id = c.id.clone();
+                        self.charts_dlg.edit_orig_id = c.id.clone();
+                        self.charts_dlg.edit = Some(c);
+                    } else {
+                        self.charts_dlg.selected_id.clear();
+                        self.charts_dlg.edit_orig_id.clear();
+                        self.charts_dlg.edit = None;
+                    }
+                    self.charts_dlg.dirty = false;
+                    self.charts_dlg.delete_confirm = None;
+                    let msg = "Cartela apagada.".to_string();
+                    self.charts_dlg.msg = msg.clone();
+                    self.charts_dlg.msg_err = false;
+                    self.status = msg;
+                }
+                Err(e) => {
+                    self.charts_dlg.msg = e.clone();
+                    self.charts_dlg.msg_err = true;
+                    self.charts_dlg.delete_confirm = None;
+                    self.status = e;
+                }
+            }
+        }
+        if do_save {
+            if let Some(mut ch) = self.charts_dlg.edit.clone() {
+                ch.nome = ch.nome.trim().to_string();
+                ch.origem = ch.origem.trim().to_string();
+                if ch.nome.is_empty() {
+                    self.charts_dlg.msg = "Informe um nome para a cartela.".into();
+                    self.charts_dlg.msg_err = true;
+                } else if ch.linhas.is_empty() {
+                    self.charts_dlg.msg = "A cartela precisa ter pelo menos uma cor.".into();
+                    self.charts_dlg.msg_err = true;
+                } else {
+                    let old_id = self.charts_dlg.edit_orig_id.clone();
+                    let new_id = charts::slug(&ch.nome);
+                    let conflict_builtin = charts::builtin().iter().any(|b| b.id == new_id);
+                    let conflict_other = new_id != old_id && list.iter().any(|c| c.id == new_id);
+                    if conflict_builtin {
+                        self.charts_dlg.msg = "Este nome já é usado por uma cartela do programa.".into();
+                        self.charts_dlg.msg_err = true;
+                    } else if conflict_other {
+                        self.charts_dlg.msg = "Já existe outra cartela com este nome.".into();
+                        self.charts_dlg.msg_err = true;
+                    } else {
+                        ch.id = new_id.clone();
+                        ch.fixa = false;
+                        if ch.origem.is_empty() {
+                            ch.origem = "Criada no OpenStitch".into();
+                        }
+                        for l in &mut ch.linhas {
+                            l.cartela = ch.nome.clone();
+                        }
+                        match charts::save_user(&ch) {
+                            Ok(_) => {
+                                if !old_id.is_empty() && old_id != new_id {
+                                    let _ = charts::delete_user(&old_id);
+                                    if cur_id == old_id {
+                                        let _ = self.set_chart(&new_id);
+                                    }
+                                } else if cur_id == new_id {
+                                    let _ = self.set_chart(&new_id);
+                                }
+                                let msg = format!("Cartela \"{}\" salva.", ch.nome);
+                                self.charts_dlg.selected_id = new_id.clone();
+                                self.charts_dlg.edit_orig_id = new_id;
+                                self.charts_dlg.edit = Some(ch);
+                                self.charts_dlg.dirty = false;
+                                self.charts_dlg.msg = msg.clone();
+                                self.charts_dlg.msg_err = false;
+                                self.status = msg;
+                            }
+                            Err(e) => {
+                                self.charts_dlg.msg = e.clone();
+                                self.charts_dlg.msg_err = true;
+                                self.status = e;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if do_import {
+            self.files.show_for(Purpose::ImportChart, "");
+        }
+        if do_export {
+            if let Some(mut ch) = self.charts_dlg.edit.clone() {
+                for l in &mut ch.linhas {
+                    l.cartela = ch.nome.clone();
+                }
+                let fname = if ch.id.is_empty() { charts::slug(&ch.nome) } else { ch.id.clone() };
+                self.export_chart = Some(ch);
+                self.files.show_for(Purpose::ExportChart, &fname);
+            }
+        }
+        if !open {
+            self.charts_dlg.open = false;
+            self.charts_dlg.delete_confirm = None;
+        }
+    }
+
+    fn swap_chart_window(&mut self, ctx: &egui::Context) {
+        if !self.swap_dlg.open {
+            return;
+        }
+        let all = charts::all();
+        if self.swap_dlg.target_id.is_empty() || !all.iter().any(|c| c.id == self.swap_dlg.target_id) {
+            self.swap_dlg.target_id = all
+                .iter()
+                .find(|c| c.id == charts::DEFAULT_ID)
+                .or_else(|| all.first())
+                .map(|c| c.id.clone())
+                .unwrap_or_else(|| charts::DEFAULT_ID.to_string());
+        }
+        let target = all
+            .iter()
+            .find(|c| c.id == self.swap_dlg.target_id)
+            .cloned()
+            .unwrap_or_else(charts::opencolours);
+        let used = charts::used_colors(&self.items);
+
+        let mut open = true;
+        let mut do_apply = false;
+        let mut close_btn = false;
+
+        egui::Window::new("Trocar cores para outra cartela")
+            .open(&mut open)
+            .default_size([520.0, 400.0])
+            .resizable(true)
+            .collapsible(false)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Cartela de destino:");
+                    let mut picked_id = self.swap_dlg.target_id.clone();
+                    egui::ComboBox::from_id_salt("swap_target_chart")
+                        .selected_text(target.nome.as_str())
+                        .width(240.0)
+                        .show_ui(ui, |ui| {
+                            for ch in &all {
+                                ui.selectable_value(&mut picked_id, ch.id.clone(), ch.nome.as_str());
+                            }
+                        })
+                        .response
+                        .on_hover_text("Troca cada cor do desenho pela mais parecida desta cartela.");
+                    if picked_id != self.swap_dlg.target_id {
+                        self.swap_dlg.target_id = picked_id;
+                        self.swap_dlg.result.clear();
+                        self.swap_dlg.result_err = false;
+                    }
+                });
+                ui.add_space(6.0);
+                if used.is_empty() {
+                    ui.label(RichText::new("O desenho não tem cores usadas.").weak());
+                } else {
+                    let lbl = if used.len() == 1 {
+                        "1 cor usada no desenho:".to_string()
+                    } else {
+                        format!("{} cores usadas no desenho:", used.len())
+                    };
+                    ui.label(RichText::new(lbl).small().weak());
+                    egui::ScrollArea::vertical()
+                        .id_salt("swap_preview_scroll")
+                        .max_height(250.0)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            egui::Grid::new("swap_preview_grid").num_columns(5).striped(true).spacing([8.0, 4.0]).show(ui, |ui| {
+                                for &old in &used {
+                                    let (r1, _) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), Sense::hover());
+                                    ui.painter().rect_filled(r1, 3.0, c32(old));
+                                    ui.painter().rect_stroke(r1, 3.0, Stroke::new(1.0, Color32::from_gray(130)), StrokeKind::Inside);
+                                    ui.label(threads::label(old));
+                                    ui.label("→");
+                                    if let Some(i) = charts::nearest_in(&target, threads::rgb(old)) {
+                                        let e = &target.linhas[i];
+                                        let (r2, _) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), Sense::hover());
+                                        let col = Color32::from_rgb(e.rgb[0], e.rgb[1], e.rgb[2]);
+                                        ui.painter().rect_filled(r2, 3.0, col);
+                                        ui.painter().rect_stroke(r2, 3.0, Stroke::new(1.0, Color32::from_gray(130)), StrokeKind::Inside);
+                                        ui.label(chart_entry_label(&target.id, e));
+                                    } else {
+                                        ui.label("—");
+                                        ui.label("—");
+                                    }
+                                    ui.end_row();
+                                }
+                            });
+                        });
+                }
+                ui.add_space(6.0);
+                ui.separator();
+                ui.horizontal(|ui| {
+                    let can = !used.is_empty() && !target.linhas.is_empty();
+                    if ui
+                        .add_enabled(can, egui::Button::new(RichText::new("Aplicar").strong()))
+                        .on_hover_text("Troca cada cor do desenho pela mais parecida desta cartela e passa a usá-la (Ctrl+Z desfaz).")
+                        .clicked()
+                    {
+                        do_apply = true;
+                    }
+                    if ui.button("Fechar").on_hover_text("Fecha esta janela.").clicked() {
+                        close_btn = true;
+                    }
+                });
+                if !self.swap_dlg.result.is_empty() {
+                    ui.add_space(4.0);
+                    if self.swap_dlg.result_err {
+                        ui.colored_label(Color32::from_rgb(220, 80, 70), &self.swap_dlg.result);
+                    } else {
+                        ui.label(RichText::new(&self.swap_dlg.result).strong());
+                    }
+                }
+            });
+
+        if do_apply {
+            let before = self.items.clone();
+            match charts::convert_colors(&mut self.items, &target) {
+                Ok(pairs) => {
+                    let after = std::mem::replace(&mut self.items, before);
+                    self.checkpoint();
+                    self.items = after;
+                    self.changed();
+                    self.rebuild();
+                    let _ = self.set_chart(&target.id);
+                    let n = pairs.len();
+                    let msg = if n == 1 {
+                        format!("1 cor trocada para {}.", target.nome)
+                    } else {
+                        format!("{n} cores trocadas para {}.", target.nome)
+                    };
+                    self.swap_dlg.result = msg.clone();
+                    self.swap_dlg.result_err = false;
+                    self.status = msg;
+                }
+                Err(e) => {
+                    self.items = before;
+                    self.swap_dlg.result = e.clone();
+                    self.swap_dlg.result_err = true;
+                    self.status = e;
+                }
+            }
+        }
+        if close_btn || !open {
+            self.swap_dlg.open = false;
         }
     }
 
@@ -8171,6 +9232,7 @@ impl App {
         let mut open = true;
         let mut confirm = false;
         let mut cancel = false;
+        let mut pick_err: Option<String> = None;
         #[cfg(test)]
         let mut open_rect = None;
         #[cfg(test)]
@@ -8224,7 +9286,7 @@ impl App {
                                                         let (sr, _) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), Sense::hover());
                                                         ui.painter().rect_filled(sr, 3.0, c32(col));
                                                         ui.painter().rect_stroke(sr, 3.0, Stroke::new(1.0, Color32::from_gray(130)), StrokeKind::Inside);
-                                                        ui.add(egui::Label::new(format!("{:03} {}", col, threads::name(col))).selectable(false));
+                                                        ui.add(egui::Label::new(threads::label(col)).selectable(false));
                                                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                                             let pts_txt = if pts == 1 { "1 ponto".to_string() } else { format!("{pts} pontos") };
                                                             ui.add(egui::Label::new(RichText::new(pts_txt).small().weak()).selectable(false));
@@ -8244,25 +9306,17 @@ impl App {
                             ui.add_space(4.0);
                             ui.separator();
                             let cur = d.colors[idx];
-                            ui.label(RichText::new(format!("Cor da parte {} ({:03} {}):", idx + 1, cur, threads::name(cur))).strong());
-                            let mut pick: Option<u8> = None;
-                            egui::Grid::new("colors_dlg_palette").spacing(egui::vec2(4.0, 4.0)).show(ui, |ui| {
-                                for i in 1..=64u8 {
-                                    let (rect, resp) = ui.allocate_exact_size(egui::vec2(24.0, 24.0), Sense::click());
-                                    ui.painter().rect_filled(rect, 2.0, c32(i));
-                                    let st = if i == cur { Stroke::new(2.5, SEL_BLUE) } else { Stroke::new(1.0, Color32::from_gray(150)) };
-                                    ui.painter().rect_stroke(rect, 2.0, st, StrokeKind::Inside);
-                                    if resp.on_hover_text(format!("{:03} {}", i, threads::name(i))).clicked() {
-                                        pick = Some(i);
+                            ui.label(RichText::new(format!("Cor da parte {} ({}):", idx + 1, threads::label(cur))).strong());
+                            if let Some(res) = draw_chart_picker(ui, "colors_dlg_palette", cur, None) {
+                                match res {
+                                    Ok(c) => {
+                                        d.colors[idx] = c;
+                                        d.picking = None;
                                     }
-                                    if i % 16 == 0 {
-                                        ui.end_row();
+                                    Err(e) => {
+                                        pick_err = Some(e);
                                     }
                                 }
-                            });
-                            if let Some(c) = pick {
-                                d.colors[idx] = c;
-                                d.picking = None;
                             }
                         } else {
                             d.picking = None;
@@ -8311,6 +9365,9 @@ impl App {
         {
             self.colors_open_rect = open_rect;
             self.colors_cancel_rect = cancel_rect;
+        }
+        if let Some(e) = pick_err {
+            self.status = e;
         }
         if confirm {
             if let Some(mut d) = self.colors_dlg.take() {

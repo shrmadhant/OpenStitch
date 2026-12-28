@@ -138,15 +138,16 @@ pub fn write_pes(runs: &[Run], name: &str) -> Vec<u8> {
             *sections += 1;
         };
         for r in &u {
+            let pec_col = crate::threads::pec_index(r.color);
             for s in &r.segs {
                 if s.is_empty() {
                     continue;
                 }
                 if let Some(l) = last {
-                    emit(&mut o, 1, r.color, &[l, s[0]], &mut sections);
+                    emit(&mut o, 1, pec_col, &[l, s[0]], &mut sections);
                 }
                 for chunk in s.chunks(30000) {
-                    emit(&mut o, 0, r.color, chunk, &mut sections);
+                    emit(&mut o, 0, pec_col, chunk, &mut sections);
                 }
                 last = s.last().copied();
             }
@@ -181,7 +182,7 @@ fn write_pec_body(o: &mut Vec<u8>, runs: &[Run], name: &str) {
     o.push((ICON_W / 8) as u8);
     o.push(ICON_H as u8);
     o.extend_from_slice(&[0x20; 12]);
-    let colors: Vec<u8> = u.iter().map(|r| r.color.clamp(1, 64)).collect();
+    let colors: Vec<u8> = u.iter().map(|r| crate::threads::pec_index(r.color)).collect();
     if colors.is_empty() {
         o.extend_from_slice(&[0x20, 0x20, 0x20, 0x20, 0x64, 0x20, 0x00, 0x20, 0x00, 0x20, 0x20, 0x20, 0xFF]);
     } else {
@@ -574,5 +575,34 @@ mod tests {
         let uncut = write_pes(&[Run { color: 5, segs, uncut: vec![1], tied: false }], "salto");
         let f_uncut = jump_flags_after_first_stitch(&uncut);
         assert!(!f_uncut.is_empty() && f_uncut.iter().all(|&f| f == 0x10), "{f_uncut:?}");
+    }
+
+    #[test]
+    fn custom_slot_with_a_classic_colour_exports_that_index() {
+        struct Guard(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                crate::threads::set_custom(std::collections::BTreeMap::new());
+            }
+        }
+        let _g = Guard(crate::threads::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner()));
+        crate::threads::set_custom(std::collections::BTreeMap::new());
+
+        let red = crate::threads::Linha {
+            cartela: "Teste".into(),
+            codigo: "R01".into(),
+            nome: "Vermelho puro".into(),
+            rgb: [237, 23, 31],
+        };
+        let slot = crate::threads::slot_for(&red).unwrap();
+        assert!(slot >= crate::threads::FIRST_CUSTOM);
+
+        let runs = vec![Run::new(slot, vec![vec![p(0.0, 0.0), p(5.0, 0.0), p(5.0, 5.0)]])];
+        let data = write_pes(&runs, "vermelho");
+        let pec = u32::from_le_bytes([data[8], data[9], data[10], data[11]]) as usize;
+        assert_eq!(data[pec + 49], 5);
+
+        let loaded = read_pes(&data).unwrap();
+        assert_eq!(loaded.runs[0].color, 5);
     }
 }

@@ -61,9 +61,13 @@ objeto por objeto e exporta arquivos **PES** para máquinas de bordar.
 
 - **Assistente de IA**: escreva um pedido dentro do programa e escolha o agente
   (Claude Code, Codex ou um comando seu); ele desenha na janela, ao vivo.
-- **Configurações** (Arquivo → Configurações): tema, bastidor padrão, agente de
-  IA e as linhas de comando de cada agente. As unidades e a calibração da tela
-  (aba Exibir) também ficam guardadas.
+- **Configurações** (Arquivo → Configurações): tema, tipo de máquina (limita os
+  bastidores oferecidos e avisa se o desenho passar do limite), bastidor padrão,
+  cartela de linhas, agente de IA e as linhas de comando de cada agente. As
+  unidades e a calibração da tela (aba Exibir) também ficam guardadas.
+- **Tecido**: seletor de tecido no desenho (**Fino**, **Médio**, **Grosso**,
+  **Malha** e **Toalha**), salvo com o projeto, que ajusta densidade, costura de
+  base e compensação de puxada na hora de gerar os pontos.
 - **Do seu jeito**
   - cortes de linha configuráveis: escolha em que saltos cortar e a partir de
     quantos milímetros;
@@ -76,9 +80,34 @@ objeto por objeto e exporta arquivos **PES** para máquinas de bordar.
     recentemente;
   - cópia de recuperação automática, sem mexer no seu arquivo.
 
+## Cores de linha
+
+O OpenStitch vem com a cartela genérica **OpenColours** como padrão e mantém a
+cartela clássica de 64 cores para compatibilidade com arquivos de bordado. Você
+pode trocar a cartela em uso a qualquer momento e converter todas as cores de um
+desenho para as linhas mais próximas de outra cartela, além de criar, editar e
+excluir cores nas suas próprias cartelas, importando e exportando em CSV.
+
+Cartelas de fabricantes de linha não vêm embutidas no programa: se quiser usar
+uma tabela externa, importe um arquivo CSV obtido de uma fonte que você possa
+usar. O formato aceito é simples:
+
+```csv
+# nome: Minha cartela
+# origem: Tabela pessoal
+codigo,nome,cor
+001,Vermelho vivo,#d62828
+002,Azul marinho,#1d3557
+```
+
+Linhas `# nome:` e `# origem:` identificam a cartela, o cabeçalho é
+`codigo,nome,cor` e as cores vão em `#rrggbb`.
+
 Os valores padrão de costura são os usuais para um tecido médio: ponto corrido
 de 2 mm, cetim de 2 mm com 4,5 linhas/mm, preenchimento de 4,5 linhas/mm com
-pontos de 4 mm a 45°, e letras com 5 linhas/mm.
+pontos de 4 mm a 45°, e letras com 5 linhas/mm. Escolher outro **tecido**
+(fino, grosso, malha ou toalha) ajusta esses valores ao gerar os pontos, e
+escolher o **tipo de máquina** filtra os bastidores compatíveis com ela.
 
 O OpenStitch é um projeto independente. PES, PEC, DST, EXP, JEF, HUS, VIP, SHV,
 PCS, SEW, XXX e PHC são nomes de formatos de arquivo de bordado; o app lê
@@ -153,7 +182,8 @@ editor, peça para ele salvar o projeto (`.bordado`) e abra no OpenStitch.
 
 Ferramentas: `ajuda`, `novo_desenho`, `abrir`, `listar_objetos`,
 `adicionar_svg`, `adicionar_forma`, `adicionar_texto`, `definir_costura`,
-`definir_cor`, `listar_linhas`, `mover_objetos`, `girar_objetos`,
+`definir_cor`, `listar_linhas`, `listar_cartelas`, `usar_cartela`,
+`definir_tecido`, `definir_maquina`, `mover_objetos`, `girar_objetos`,
 `redimensionar_objetos`, `espelhar_objetos`, `excluir_objetos`, `agrupar`,
 `desagrupar`, `ordem_de_costura`, `otimizar_ordem`, `alinhar`, `centralizar`,
 `recortar_sobreposicao`, `cortar_com_faca`, `travar_objetos`, `unir`,
@@ -248,7 +278,8 @@ script para se encontrar nomes de outros programas ou marcas no pacote.
 | `src/clip.rs` | imagem copiada na área de transferência |
 | `src/trace.rs` | imagem para regiões |
 | `src/text.rs` | texto a partir de fontes TrueType/OpenType |
-| `src/threads.rs` | tabela de cores de linha |
+| `src/threads.rs` | tabela de cores de linha e slots personalizados |
+| `src/charts.rs` | cartelas de linha (OpenColours, clássica e CSV do usuário) e conversão de cores |
 | `src/guided.rs` | direção manual (linhas de orientação) |
 | `src/mcp.rs` | servidor MCP para agentes de IA (`--mcp`) |
 | `src/assistant.rs` | Assistente de IA dentro do programa (inicia Claude Code, Codex…) |

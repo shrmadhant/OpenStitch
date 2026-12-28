@@ -7,6 +7,7 @@ mod assistant;
 mod autosave;
 mod batch;
 mod boolean;
+mod charts;
 mod clip;
 mod doc;
 mod filedlg;

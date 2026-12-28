@@ -382,6 +382,23 @@ fn finish_lines(s: &Shape, flat: &[(Vec<P>, bool)], mut parts: Parts) -> Parts {
     parts
 }
 
+fn shape_parts_for(s: &Shape, tecido: Tecido) -> Parts {
+    if tecido.is_default() {
+        shape_parts(s)
+    } else {
+        let mut adjusted = s.clone();
+        adjusted.sew = tecido.apply(&s.sew);
+        shape_parts(&adjusted)
+    }
+}
+
+fn item_parts_for(it: &Item, tecido: Tecido) -> Parts {
+    match &it.body {
+        Body::Shape(s) => shape_parts_for(s, tecido),
+        Body::Stitches(runs) => runs.iter().map(|r| (r.color, r.segs.clone())).collect(),
+    }
+}
+
 pub fn item_parts(it: &Item) -> Parts {
     match &it.body {
         Body::Shape(s) => shape_parts(s),
@@ -394,12 +411,24 @@ pub fn item_parts(it: &Item) -> Parts {
 pub struct Cache {
     map: HashMap<u64, Parts>,
     used: std::collections::HashSet<u64>,
+    tecido: Tecido,
 }
 
 impl Cache {
+    pub fn set_tecido(&mut self, t: Tecido) {
+        if self.tecido != t {
+            self.tecido = t;
+            self.map.clear();
+            self.used.clear();
+        }
+    }
+    pub fn tecido(&self) -> Tecido {
+        self.tecido
+    }
     pub fn get(&mut self, it: &Item) -> &Parts {
         self.used.insert(it.rev);
-        self.map.entry(it.rev).or_insert_with(|| item_parts(it))
+        let tecido = self.tecido;
+        self.map.entry(it.rev).or_insert_with(|| item_parts_for(it, tecido))
     }
     fn get_with(&mut self, key: u64, f: impl FnOnce() -> Parts) -> &Parts {
         self.used.insert(key);
@@ -435,23 +464,23 @@ fn holes_above(items: &[Item], k: usize) -> Option<(u64, Vec<usize>)> {
 
 /// The stitches of item `k` with the region leaving out what later shapes
 /// cover (hole sewing). The outline stays where it was drawn.
-fn parts_with_holes(items: &[Item], k: usize, above: &[usize]) -> Parts {
-    let Body::Shape(s) = &items[k].body else { return item_parts(&items[k]) };
+fn parts_with_holes(items: &[Item], k: usize, above: &[usize], tecido: Tecido) -> Parts {
+    let Body::Shape(s) = &items[k].body else { return item_parts_for(&items[k], tecido) };
     let tops: Vec<&Shape> = above.iter().filter_map(|&j| if let Body::Shape(t) = &items[j].body { Some(t) } else { None }).collect();
     let mut outline = s.clone();
     outline.sew.fill = FillKind::None;
     let mut out = match crate::boolean::cut(s, &tops, crate::boolean::DEFAULT_OVERLAP) {
-        crate::boolean::Cut::Untouched => return shape_parts(s),
+        crate::boolean::Cut::Untouched => return shape_parts_for(s, tecido),
         crate::boolean::Cut::Covered => Vec::new(),
         crate::boolean::Cut::Changed(paths) => {
             let mut region = s.clone();
             region.paths = paths;
             region.sew.line = LineKind::None;
-            shape_parts(&region)
+            shape_parts_for(&region, tecido)
         }
     };
     if s.sew.line != LineKind::None {
-        out.extend(shape_parts(&outline));
+        out.extend(shape_parts_for(&outline, tecido));
     }
     out
 }
@@ -492,8 +521,9 @@ pub fn build_runs(items: &[Item], cache: &mut Cache, trims: &Trims) -> Vec<Run> 
                 push_color(r.color, pieces);
             }
         } else {
+            let tecido = cache.tecido();
             let parts = match holes_above(items, k) {
-                Some((key, above)) => cache.get_with(key, || parts_with_holes(items, k, &above)).clone(),
+                Some((key, above)) => cache.get_with(key, || parts_with_holes(items, k, &above, tecido)).clone(),
                 None => cache.get(it).clone(),
             };
             for (color, pieces) in parts {
@@ -786,5 +816,33 @@ mod tests {
         assert_eq!(stats(&runs).jumps, 2);
         let stream = to_stream(&runs);
         assert_eq!(crate::render::cut_points(&stream).len(), 2);
+    }
+
+    #[test]
+    fn tecido_toalha_adds_stitches_and_medio_matches_default() {
+        let sew = Sewing {
+            line: LineKind::None,
+            fill: FillKind::Tatami,
+            fill_color: 5,
+            underlay: false,
+            ..Sewing::default()
+        };
+        let items = vec![Item::shape("q", Shape::new(vec![rect_path(p(-15.0, -15.0), p(15.0, 15.0))], sew))];
+        let trims = Trims::default();
+
+        let mut c_def = Cache::default();
+        let def_runs = build_runs(&items, &mut c_def, &trims);
+        let n_def = stats(&def_runs).stitches;
+
+        let mut c_var = Cache::default();
+        c_var.set_tecido(Tecido::Toalha);
+        let toalha_runs = build_runs(&items, &mut c_var, &trims);
+        let n_toalha = stats(&toalha_runs).stitches;
+        assert!(n_toalha > n_def, "Toalha ({n_toalha}) should have more stitches than Medio ({n_def})");
+
+        c_var.set_tecido(Tecido::Medio);
+        let medio_runs = build_runs(&items, &mut c_var, &trims);
+        assert_eq!(stats(&medio_runs).stitches, n_def);
+        assert_eq!(medio_runs[0].segs, def_runs[0].segs);
     }
 }

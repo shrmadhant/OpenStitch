@@ -158,6 +158,8 @@ mod tests {
                 items: Vec::new(),
                 guias: RulerGuides::default(),
                 cortes: Trims::default(),
+                linhas: std::collections::BTreeMap::new(),
+                tecido: crate::doc::Tecido::default(),
             },
         }
     }

@@ -262,7 +262,7 @@ pub fn warning(f: Format, runs: &[Run]) -> Option<String> {
 
 pub fn recolor(runs: &mut [Run], colors: &[u8]) {
     for (r, &c) in runs.iter_mut().zip(colors.iter()) {
-        r.color = c.clamp(1, 64);
+        r.color = c.max(1);
     }
 }
 
@@ -838,7 +838,7 @@ fn write_jef(runs: &[Run]) -> Result<Vec<u8>, String> {
     let mut prev_chart: Option<u8> = None;
     let mut prev_jef: Option<i32> = None;
     for r in &clean {
-        let c = r.color.clamp(1, 64);
+        let c = r.color;
         let rgb = threads::rgb(c);
         let mut idx = jef_nearest(rgb, None);
         if prev_jef == Some(idx) && prev_chart != Some(c) {

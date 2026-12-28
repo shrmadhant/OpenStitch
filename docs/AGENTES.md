@@ -124,8 +124,16 @@ depois). Útil para gerar várias matrizes em sequência.
 - **Objetos são numerados a partir de 1, na ordem de costura.** O que é
   costurado depois fica por cima. Excluir objetos muda os números dos seguintes:
   use `listar_objetos` de novo depois.
-- **Cores**: código da cartela de 1 a 64 (`listar_linhas`), `"#rrggbb"` (vira a
-  linha mais próxima) ou o nome da linha.
+- **Cores e cartelas**: a cartela padrão é a **OpenColours** (`listar_cartelas`
+  mostra as cartelas disponíveis, incluindo as do usuário em CSV; `usar_cartela`
+  troca a cartela em uso e, com `converter: true`, converte as cores do desenho;
+  `listar_linhas` lista as linhas). Toda chave de cor aceita código da cartela
+  em uso (ex.: `"OC012"`), `"#rrggbb"` (vira a linha mais próxima da cartela em
+  uso), número de 1 a 64 (cartela clássica de 64 cores) ou o nome da linha.
+- **Tecido e máquina**: `definir_tecido` (`fino`, `medio`, `grosso`, `malha`,
+  `toalha`) ajusta densidade, costura de base e compensação ao gerar pontos;
+  `definir_maquina` define o limite de bastidor da máquina e avisa se o bastidor
+  passar dele.
 - **Arquivos**: um arquivo existente nunca é substituído sem
   `"sobrescrever": true`; a pasta precisa existir; a extensão é acrescentada.
 - **Confira sempre** com `previa` (imagem PNG com visual de linha real) e
@@ -153,7 +161,11 @@ de `adicionar_svg`.
 | `adicionar_texto` | texto com as fontes do computador, uma letra por objeto | `texto*`, `tamanho_mm`, `fonte`, `espacamento`, `x`, `y` + costura |
 | `definir_costura` | muda a costura de objetos | `objetos*` + costura |
 | `definir_cor` | troca a cor (também de bordados prontos) | `objetos*`, `cor*`, `alvo` |
-| `listar_linhas` | a cartela de 64 linhas | — |
+| `listar_linhas` | a cartela de linhas em uso (ou a pedida): código, nome e cor | `cartela` |
+| `listar_cartelas` | lista todas as cartelas de linhas (do programa e do usuário em CSV) e qual está em uso | — |
+| `usar_cartela` | escolhe a cartela em uso; com `converter: true`, troca as cores já usadas no desenho pelas mais próximas da nova cartela | `cartela*`, `converter` |
+| `definir_tecido` | define o tipo de tecido do desenho (ajusta densidade, costura de base e compensação de puxada ao gerar pontos); sem parâmetro, lista os tipos | `tecido` (`fino`, `medio`, `grosso`, `malha`, `toalha`) |
+| `definir_maquina` | define o tipo de máquina para avisar quando o bastidor passar do limite; sem parâmetro, lista os tipos | `maquina` |
 | `mover_objetos` | move por dx/dy ou leva o centro a um ponto | `objetos*`, `dx`, `dy`, `centro_x`, `centro_y` |
 | `girar_objetos` | gira (graus, horário na tela) | `objetos*`, `graus*`, `centro_x`, `centro_y` |
 | `redimensionar_objetos` | escala ou largura/altura em mm | `objetos*`, `escala`, `largura`, `altura`, `manter_proporcao` |
@@ -161,7 +173,7 @@ de `adicionar_svg`.
 | `excluir_objetos` | exclui | `objetos*` |
 | `agrupar` / `desagrupar` | grupos (movem juntos no editor) | `objetos*` |
 | `ordem_de_costura` | leva um ou vários objetos juntos a uma posição, ou aplica uma ordem inteira | `objeto` ou `objetos` + `posicao` ("primeiro", "ultimo" ou número), ou `ordem` |
-| `otimizar_ordem` | junta cores iguais para ter menos trocas (mantém a ordem dentro de cada cor e avisa sobreposições que viraram) | `cores` (lista opcional de códigos 1–64) |
+| `otimizar_ordem` | junta cores iguais para ter menos trocas (mantém a ordem dentro de cada cor e avisa sobreposições que viraram) | `cores` (lista opcional de códigos da cartela, 1–64, `"#rrggbb"` ou nomes) |
 | `alinhar` | alinha objetos entre si | `objetos*`, `modo*` |
 | `centralizar` | leva ao centro do bastidor | `objetos` |
 | `medir` | mede sem mudar nada: distância e ângulo entre dois pontos, tamanho e bordas de 1 objeto, ou distância entre os centros e espaço (ou sobreposição) entre as bordas de 2 objetos | `de` + `ate` (`[x, y]`), ou `objetos` (1 ou 2) |
@@ -180,7 +192,7 @@ de `adicionar_svg`.
 | `copiar_em_circulo` | cópias em volta de um círculo ou elipse; o original fica no alto | `objetos*`, `quantidade` (conta o original, padrão 6), `raio` ou `raio_x`/`raio_y`, `girar` (padrão true) |
 | `padrao_floral` | uma pétala vira flor: cópias giradas em volta de um centro logo abaixo dela, unidas numa forma | `objetos*`, `petalas` (padrão 6), `distancia` (mm), `unir` (padrão true) |
 | `desfazer` | desfaz a última alteração | — |
-| `estatisticas` | pontos, cores, cortes (e a regra atual), tamanho, tempo | — |
+| `estatisticas` | pontos, cores (com código da cartela e cartela), cortes, tamanho, tecido, máquina e tempo | — |
 | `cortes_de_linha` | consulta ou muda quando a máquina corta a linha nos saltos (sem corte, a linha fica para aparar à mão; cada corte toma tempo) | `quando` (`sempre`/`entre_objetos`/`nunca`), `minimo_mm` (2–50) |
 | `previa` | imagem PNG do bordado (com visual realista ajustável, cortes/saltos e imagem de fundo opcional para comparação) | `realista`, `largura_px`, `area` (desenho/bastidor), `espessura_linha_mm`, `brilho`, `luz_graus`, `cortes`, `saltos`, `imagem_fundo` (`caminho*`, `largura_mm`, `centro_x`, `centro_y`, `opacidade`, `por_cima`), `salvar_em`, `sobrescrever` |
 | `salvar_projeto` | grava o projeto editável (.bordado) | `caminho*`, `sobrescrever` |
@@ -198,7 +210,7 @@ com seu próprio grupo.
 |---|---|
 | `preenchimento` | `nenhum`, `tatami`, `cetim` |
 | `linha` | `nenhuma`, `corrido`, `triplo`, `cetim` |
-| `cor`, `cor_preenchimento`, `cor_linha` | código 1–64, `"#rrggbb"` ou nome |
+| `cor`, `cor_preenchimento`, `cor_linha` | código da cartela em uso (ex.: `"OC012"`), 1–64 (cartela clássica), `"#rrggbb"` ou nome |
 | `densidade` | linhas por mm do preenchimento (4–5 é o normal) |
 | `comprimento_ponto` | mm, pontos do tatami (3–4) |
 | `densidade_cetim`, `largura_cetim` | linha em cetim: linhas/mm e largura em mm |
