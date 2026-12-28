@@ -3,6 +3,7 @@
 //! Layout follows the publicly documented format.
 
 use crate::doc::Run;
+use crate::formats::Loaded;
 use crate::geom::*;
 use crate::stitch::{to_stream, Cmd};
 
@@ -27,7 +28,7 @@ fn wstr16(o: &mut Vec<u8>, s: &str) {
 }
 
 /// Convert runs (mm) to integer units of 0.1 mm, centred on the origin.
-fn to_units(runs: &[Run]) -> Vec<Run> {
+pub(crate) fn to_units(runs: &[Run]) -> Vec<Run> {
     let mut b = BBox::empty();
     for r in runs {
         for s in &r.segs {
@@ -46,6 +47,7 @@ fn to_units(runs: &[Run]) -> Vec<Run> {
                 .map(|s| s.iter().map(|q| p(((q.x - c.x) * 10.0).round(), ((q.y - c.y) * 10.0).round())).collect())
                 .collect(),
             uncut: r.uncut.clone(),
+            tied: r.tied,
         })
         .collect()
 }
@@ -317,12 +319,6 @@ fn icon(runs: &[&Run], b: &BBox) -> Vec<u8> {
 
 // ---------------------------------------------------------------- reading
 
-pub struct Loaded {
-    pub runs: Vec<Run>,
-    pub label: String,
-    pub version: String,
-}
-
 pub fn read_pes(data: &[u8]) -> Result<Loaded, String> {
     if data.len() < 12 {
         return Err("arquivo pequeno demais".into());
@@ -335,10 +331,9 @@ pub fn read_pes(data: &[u8]) -> Result<Loaded, String> {
     } else {
         return Err("não é um arquivo PES/PEC".into());
     };
-    if pec + 532 > data.len() {
+    if pec.checked_add(532).map_or(true, |end| end > data.len()) {
         return Err("bloco PEC fora do arquivo".into());
     }
-    let label = String::from_utf8_lossy(&data[pec + 3..pec + 19]).trim().to_string();
     let cc = data[pec + 48] as usize + 1;
     let colors: Vec<u8> = data[pec + 49..pec + 49 + cc.min(255)].to_vec();
     let mut i = pec + 532;
@@ -347,11 +342,8 @@ pub fn read_pes(data: &[u8]) -> Result<Loaded, String> {
         *i += 1;
         v
     };
-    let mut runs: Vec<Run> = Vec::new();
-    let mut ci = 0usize;
-    let col = |ci: usize| colors.get(ci).copied().unwrap_or(20).clamp(1, 64);
-    runs.push(Run::new(col(0), vec![Vec::new()]));
-    let (mut x, mut y) = (0i32, 0i32);
+    let mut cmds = Vec::new();
+    let (mut x, mut y) = (0i64, 0i64);
     let mut guard = 0usize;
     loop {
         guard += 1;
@@ -360,13 +352,13 @@ pub fn read_pes(data: &[u8]) -> Result<Loaded, String> {
         }
         let Some(b1) = rd(&mut i) else { break };
         if b1 == 0xFF {
+            cmds.push(Cmd::End);
             break;
         }
         if b1 == 0xFE {
             rd(&mut i);
             rd(&mut i);
-            ci += 1;
-            runs.push(Run::new(col(ci), vec![Vec::new()]));
+            cmds.push(Cmd::ColorChange(0));
             continue;
         }
         let (dx, fx) = if b1 & 0x80 != 0 {
@@ -382,31 +374,20 @@ pub fn read_pes(data: &[u8]) -> Result<Loaded, String> {
         } else {
             (sign7(c1), 0)
         };
-        let before = p(x as f64 / 10.0, y as f64 / 10.0);
-        x += dx;
-        y += dy;
-        let here = p(x as f64 / 10.0, y as f64 / 10.0);
-        let run = runs.last_mut().unwrap();
+        x += dx as i64;
+        y += dy as i64;
+        let here = p(x as f64, y as f64);
         if (fx | fy) != 0 {
-            if run.segs.last().map_or(false, |s| !s.is_empty()) {
-                run.segs.push(Vec::new());
-            }
+            cmds.push(Cmd::Jump(here, true));
         } else {
-            let seg = run.segs.last_mut().unwrap();
-            if seg.is_empty() {
-                seg.push(before);
-            }
-            seg.push(here);
+            cmds.push(Cmd::Stitch(here));
         }
     }
-    for r in &mut runs {
-        r.segs.retain(|s| s.len() >= 2);
-    }
-    runs.retain(|r| !r.segs.is_empty());
+    let runs = crate::formats::from_list(&cmds, &colors);
     if runs.is_empty() {
         return Err("nenhum ponto encontrado".into());
     }
-    Ok(Loaded { runs, label, version })
+    Ok(Loaded { runs, version, colors_known: true })
 }
 
 fn sign7(v: u8) -> i32 {
@@ -566,7 +547,7 @@ mod tests {
         assert!(!f_trim.is_empty() && f_trim.iter().all(|&f| f == 0x20), "{f_trim:?}");
 
         // uncut jump -> plain jump flag 0x10
-        let uncut = write_pes(&[Run { color: 5, segs, uncut: vec![1] }], "salto");
+        let uncut = write_pes(&[Run { color: 5, segs, uncut: vec![1], tied: false }], "salto");
         let f_uncut = jump_flags_after_first_stitch(&uncut);
         assert!(!f_uncut.is_empty() && f_uncut.iter().all(|&f| f == 0x10), "{f_uncut:?}");
     }

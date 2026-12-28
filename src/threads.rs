@@ -86,16 +86,21 @@ pub fn name(idx: u8) -> &'static str {
     PEC_THREADS[(idx as usize).min(64)].name
 }
 
+/// Perceptually weighted squared RGB distance.
+pub fn rgb_dist(a: [u8; 3], b: [u8; 3]) -> f64 {
+    let rm = (a[0] as f64 + b[0] as f64) * 0.5;
+    let dr = a[0] as f64 - b[0] as f64;
+    let dg = a[1] as f64 - b[1] as f64;
+    let db = a[2] as f64 - b[2] as f64;
+    (2.0 + rm / 256.0) * dr * dr + 4.0 * dg * dg + (2.0 + (255.0 - rm) / 256.0) * db * db
+}
+
 /// Nearest chart colour (1..=64) to an RGB value, using a weighted distance.
 pub fn nearest(c: [u8; 3]) -> u8 {
     let mut best = 20u8;
     let mut bd = f64::INFINITY;
     for (i, th) in PEC_THREADS.iter().enumerate().skip(1).take(61) {
-        let rm = (c[0] as f64 + th.rgb[0] as f64) * 0.5;
-        let dr = c[0] as f64 - th.rgb[0] as f64;
-        let dg = c[1] as f64 - th.rgb[1] as f64;
-        let db = c[2] as f64 - th.rgb[2] as f64;
-        let d = (2.0 + rm / 256.0) * dr * dr + 4.0 * dg * dg + (2.0 + (255.0 - rm) / 256.0) * db * db;
+        let d = rgb_dist(c, th.rgb);
         if d < bd {
             bd = d;
             best = i as u8;

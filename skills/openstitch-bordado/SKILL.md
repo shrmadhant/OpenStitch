@@ -31,7 +31,8 @@ description: Criar ou editar uma matriz de bordado no OpenStitch pelas ferrament
    (`linhas_guia`), alinhe as peças a elas. Para copiar uma referência, use
    `previa` com `imagem_fundo`; com `cortes: true` aparecem tesouras onde a
    linha é cortada.
-6. **Acabamento**: `estatisticas`, ordem de costura e exportação (skill
+6. **Acabamento**: `estatisticas`, ordem de costura e exportação com
+   `exportar_bordado` em PES, PEC, DST, EXP ou JEF (skill
    openstitch-cores-e-acabamento).
 
 ## Regras fixas

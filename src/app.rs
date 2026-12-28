@@ -7,7 +7,8 @@ use crate::keys::{self, Action, Combo, Keymap};
 use crate::stitch::{self, Cache, Cmd};
 use crate::prims::{self, ArcKind, Param, Prim};
 use crate::measure::{self, Units};
-use crate::{autosave, ops, pes, render, shapelib, svgimp, text, threads, trace};
+use crate::formats::{self, DstOpts, Format, Loaded};
+use crate::{autosave, ops, render, shapelib, svgimp, text, threads, trace};
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -782,6 +783,169 @@ mod tests {
         }
         assert_eq!(m.app.edits, e1);
     }
+
+    #[test]
+    fn dst_dialog_confirm_undo_and_cut_jumps() {
+        let dir = std::env::temp_dir().join(format!("openstitch-app-dst-confirm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+
+        let mut m = Mouse::new();
+        m.app.rebuild();
+        let expected_blocks = m.app.runs.len();
+        assert!(expected_blocks >= 2);
+        let dst_bytes = formats::write(Format::Dst, &m.app.runs, "amostra", &m.app.dst).unwrap();
+        let dst_path = dir.join("amostra.dst");
+        std::fs::write(&dst_path, &dst_bytes).unwrap();
+
+        let before_len = m.app.items.len();
+        m.app.open_path(dst_path);
+        m.step(vec![]);
+        m.step(vec![]);
+
+        assert!(m.app.colors_dlg.is_some());
+        assert_eq!(m.app.items.len(), before_len);
+        assert_eq!(m.app.colors_dlg.as_ref().unwrap().colors.len(), expected_blocks);
+
+        // choose colours, then change cut_jumps and make sure the chosen colours stay
+        let picked: Vec<u8> = (0..expected_blocks).map(|k| ((k * 7 + 10) % 64 + 1) as u8).collect();
+        {
+            let dlg = m.app.colors_dlg.as_mut().unwrap();
+            dlg.colors = picked.clone();
+            dlg.set_cut_jumps(5);
+            assert_eq!(dlg.cut_jumps, 5);
+            assert_eq!(dlg.colors, picked);
+        }
+        m.step(vec![]);
+
+        let open_btn = m.app.colors_open_rect.expect("Abrir button rect");
+        m.click(open_btn.center());
+
+        assert!(m.app.colors_dlg.is_none());
+        assert_eq!(m.app.items.len(), before_len + expected_blocks);
+        let added = &m.app.items[before_len..];
+        let got_colors: Vec<u8> = added.iter().map(|it| it.colors()[0]).collect();
+        assert_eq!(got_colors, picked);
+        let gid = added[0].group;
+        assert!(gid.is_some());
+        assert!(added.iter().all(|it| it.group == gid));
+
+        // one Ctrl+Z takes all added blocks away
+        let mut modifiers = egui::Modifiers::NONE;
+        modifiers.ctrl = true;
+        modifiers.command = true;
+        m.step(vec![egui::Event::Key {
+            key: egui::Key::Z,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }]);
+        assert_eq!(m.app.items.len(), before_len);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dst_dialog_cancel_adds_nothing() {
+        let dir = std::env::temp_dir().join(format!("openstitch-app-dst-cancel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+
+        let mut m = Mouse::new();
+        m.app.rebuild();
+        let dst_bytes = formats::write(Format::Dst, &m.app.runs, "amostra", &m.app.dst).unwrap();
+        let dst_path = dir.join("amostra.dst");
+        std::fs::write(&dst_path, &dst_bytes).unwrap();
+
+        let before_len = m.app.items.len();
+        m.app.open_path(dst_path.clone());
+        m.step(vec![]);
+        m.step(vec![]);
+        assert!(m.app.colors_dlg.is_some());
+        let cancel_btn = m.app.colors_cancel_rect.expect("Cancelar button rect");
+        m.click(cancel_btn.center());
+        assert!(m.app.colors_dlg.is_none());
+        assert_eq!(m.app.items.len(), before_len);
+
+        // Esc also cancels
+        m.app.open_path(dst_path.clone());
+        m.step(vec![]);
+        assert!(m.app.colors_dlg.is_some());
+        m.step(vec![egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Default::default(),
+        }]);
+        assert!(m.app.colors_dlg.is_none());
+        assert_eq!(m.app.items.len(), before_len);
+
+        // open_from_start keeps the blank page while waiting and after cancelling
+        let mut m2 = Mouse::new();
+        m2.app.edits = 0;
+        m2.app.open_from_start(dst_path);
+        assert!(m2.app.items.is_empty());
+        assert!(m2.app.colors_dlg.is_some());
+        m2.step(vec![]);
+        m2.step(vec![egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Default::default(),
+        }]);
+        assert!(m2.app.colors_dlg.is_none());
+        assert!(m2.app.items.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn export_dst_exp_jef_and_open_jef() {
+        let dir = std::env::temp_dir().join(format!("openstitch-app-formats-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+
+        let mut m = Mouse::new();
+        m.app.rebuild();
+        let blocks = m.app.runs.len();
+        assert!(blocks >= 2);
+
+        for (purpose, fmt, file) in [
+            (Purpose::ExportDst, Format::Dst, "teste.dst"),
+            (Purpose::ExportExp, Format::Exp, "teste.exp"),
+            (Purpose::ExportJef, Format::Jef, "teste.jef"),
+        ] {
+            let path = dir.join(file);
+            m.app.save_to(purpose, path.clone());
+            let bytes = std::fs::read(&path).unwrap();
+            let loaded = formats::read(fmt, &bytes, m.app.dst.saltos_corte).unwrap();
+            assert_eq!(loaded.runs.len(), blocks);
+            if !fmt.has_colors() {
+                assert!(m.app.status.contains("o arquivo não guarda as cores: anote a ordem delas"));
+            }
+        }
+
+        // a JEF opens directly without asking for colours
+        let before = m.app.items.len();
+        m.app.open_path(dir.join("teste.jef"));
+        assert!(m.app.colors_dlg.is_none());
+        assert_eq!(m.app.items.len(), before + blocks);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_dst_defaults_and_clamps() {
+        assert_eq!(load_dst(&serde_json::json!({})), DstOpts::default());
+        assert_eq!(load_dst(&serde_json::json!({"dst": "bad"})), DstOpts::default());
+        assert_eq!(
+            load_dst(&serde_json::json!({"dst": {"marcar_cortes": false, "saltos_corte": 99}})),
+            DstOpts { marcar_cortes: false, saltos_corte: formats::CUT_JUMPS_RANGE.1 }
+        );
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -968,6 +1132,36 @@ struct TraceDlg {
     name: String,
 }
 
+struct ColorsDlg {
+    data: Vec<u8>,
+    format: Format,
+    name: String,
+    path: PathBuf,
+    loaded: Loaded,
+    colors: Vec<u8>,
+    picking: Option<usize>,
+    cut_jumps: u32,
+}
+
+impl ColorsDlg {
+    /// Re-read the file bytes with a new DST cut-jump threshold, keeping chosen colours.
+    fn set_cut_jumps(&mut self, cut_jumps: u32) {
+        let cut_jumps = cut_jumps.clamp(formats::CUT_JUMPS_RANGE.0, formats::CUT_JUMPS_RANGE.1);
+        self.cut_jumps = cut_jumps;
+        if let Ok(l) = formats::read(self.format, &self.data, cut_jumps) {
+            let mut colors = Vec::with_capacity(l.runs.len());
+            for (k, r) in l.runs.iter().enumerate() {
+                colors.push(self.colors.get(k).copied().unwrap_or(r.color));
+            }
+            self.loaded = l;
+            self.colors = colors;
+            if self.picking.is_some_and(|i| i >= self.colors.len()) {
+                self.picking = None;
+            }
+        }
+    }
+}
+
 struct Shot {
     path: PathBuf,
     frame: u32,
@@ -1018,6 +1212,7 @@ pub struct App {
     sim_speed: f32,
     files: FileDialog,
     trace_dlg: Option<TraceDlg>,
+    colors_dlg: Option<ColorsDlg>,
     template: Option<Template>,
     fonts: Vec<PathBuf>,
     font_idx: usize,
@@ -1123,6 +1318,8 @@ pub struct App {
     trims: Trims,
     /// default thread cut rule for new designs (saved)
     default_trims: Trims,
+    /// DST thread cut options (saved)
+    dst: DstOpts,
     /// keyboard shortcuts (saved)
     keymap: Keymap,
     /// action waiting for a new shortcut key press in Configurações
@@ -1171,6 +1368,10 @@ pub struct App {
     panels: Panels,
     order_rt: PanelRuntime,
     side_rt: PanelRuntime,
+    #[cfg(test)]
+    colors_open_rect: Option<Rect>,
+    #[cfg(test)]
+    colors_cancel_rect: Option<Rect>,
 }
 
 /// The AI prompt panel: which agent, its command templates and the request.
@@ -1376,6 +1577,14 @@ fn load_trims(s: &serde_json::Value) -> Trims {
         .clamped()
 }
 
+/// The saved DST thread cut option.
+fn load_dst(s: &serde_json::Value) -> DstOpts {
+    s.get("dst")
+        .and_then(|v| serde_json::from_value::<DstOpts>(v.clone()).ok())
+        .unwrap_or_default()
+        .clamped()
+}
+
 /// The saved hoop for new designs (130 × 180 mm unless changed).
 fn load_hoop(s: &serde_json::Value) -> Hoop {
     let a = s.get("bastidor_padrao").and_then(|v| v.as_array());
@@ -1448,6 +1657,7 @@ impl App {
         let agent_on = screenshot.is_none() && settings.get("agente").and_then(|v| v.as_bool()).unwrap_or(false);
         let default_hoop = load_hoop(&settings);
         let default_trims = load_trims(&settings);
+        let dst = load_dst(&settings);
         let keymap = settings.get("atalhos").map(Keymap::from_json).unwrap_or_default();
         let mut quick_bar = settings.get("barra_rapida").map(keys::bar_from_json).unwrap_or_else(keys::default_bar);
         quick_bar.truncate(MAX_QUICK_BAR);
@@ -1506,6 +1716,7 @@ impl App {
             sim_speed: 400.0,
             files: FileDialog::new(),
             trace_dlg: None,
+            colors_dlg: None,
             template: None,
             fonts,
             font_idx,
@@ -1570,6 +1781,7 @@ impl App {
             overview: false,
             trims: default_trims,
             default_trims,
+            dst,
             keymap,
             key_wait: None,
             key_msg: String::new(),
@@ -1599,6 +1811,10 @@ impl App {
             panels,
             order_rt: PanelRuntime::new(WhichPanel::Order.default_width()),
             side_rt: PanelRuntime::new(WhichPanel::Side.default_width()),
+            #[cfg(test)]
+            colors_open_rect: None,
+            #[cfg(test)]
+            colors_cancel_rect: None,
         };
         app.calib_measured = calib_bar_mm(app.units);
         if agent_on {
@@ -1669,6 +1885,24 @@ impl App {
             if v.contains("paineis") {
                 app.panels.order = PanelState { dock: Dock::Floating, auto_hide: false, shown: true };
                 app.panels.side = PanelState { dock: Dock::Right, auto_hide: true, shown: true };
+            }
+            if v.contains("dst") {
+                app.rebuild();
+                if let Ok(data) = formats::write(Format::Dst, &app.runs, &app.doc_name, &app.dst) {
+                    if let Ok(loaded) = formats::read(Format::Dst, &data, app.dst.saltos_corte) {
+                        let colors = loaded.runs.iter().map(|r| r.color).collect();
+                        app.colors_dlg = Some(ColorsDlg {
+                            data,
+                            format: Format::Dst,
+                            name: "exemplo".into(),
+                            path: PathBuf::new(),
+                            loaded,
+                            colors,
+                            picking: None,
+                            cut_jumps: app.dst.saltos_corte,
+                        });
+                    }
+                }
             }
             app.ai.check_programs();
         }
@@ -2627,7 +2861,7 @@ impl App {
         self.hoop = self.welcome_hoop;
         self.fit_pending = true;
         self.open_path(path);
-        if self.items.is_empty() && self.trace_dlg.is_none() && self.project_path.is_none() {
+        if self.items.is_empty() && self.trace_dlg.is_none() && self.colors_dlg.is_none() && self.project_path.is_none() {
             // nothing was opened: keep the sample (the status line says why)
             self.items = items;
             self.doc_name = name;
@@ -2641,6 +2875,34 @@ impl App {
         self.edits_copied = self.edits;
     }
 
+    fn add_loaded(&mut self, l: Loaded, name: String, path: &Path) {
+        let n: usize = l.runs.iter().map(|r| r.segs.iter().map(|s| s.len()).sum::<usize>()).sum();
+        self.status = format!("Bordado {} aberto: {} pontos, {} cores", l.version, n, l.runs.len());
+        let first = self.items.is_empty();
+        // one object per colour block, grouped (Ctrl+Shift+G ungroups)
+        let gid = self.items.iter().filter_map(|i| i.group).max().unwrap_or(0) + 1;
+        let multi = l.runs.len() > 1;
+        let parts: Vec<Item> = l
+            .runs
+            .into_iter()
+            .enumerate()
+            .map(|(k, r)| {
+                let label = if multi { format!("{name} {} ({})", k + 1, threads::name(r.color)) } else { name.clone() };
+                let mut it = Item::stitches(label, vec![r]);
+                it.group = multi.then_some(gid);
+                it
+            })
+            .collect();
+        self.add_items(parts, false);
+        if first {
+            self.doc_name = name;
+        }
+        self.fit_pending = true;
+        if !path.as_os_str().is_empty() {
+            self.add_recent(path);
+        }
+    }
+
     fn open_path(&mut self, path: PathBuf) {
         let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
         let name = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "importado".into());
@@ -2651,35 +2913,27 @@ impl App {
                 return;
             }
         };
-        match ext.as_str() {
-            "pes" | "pec" => match pes::read_pes(&data) {
+        if let Some(fmt) = Format::from_ext(&ext) {
+            match formats::read(fmt, &data, self.dst.saltos_corte) {
+                Ok(l) if l.colors_known => self.add_loaded(l, name, &path),
                 Ok(l) => {
-                    let n: usize = l.runs.iter().map(|r| r.segs.iter().map(|s| s.len()).sum::<usize>()).sum();
-                    self.status = format!("Bordado {} aberto: {} pontos, {} cores", l.version, n, l.runs.len());
-                    let first = self.items.is_empty();
-                    // one object per colour block, grouped (Ctrl+Shift+G ungroups)
-                    let gid = self.items.iter().filter_map(|i| i.group).max().unwrap_or(0) + 1;
-                    let multi = l.runs.len() > 1;
-                    let parts: Vec<Item> = l
-                        .runs
-                        .into_iter()
-                        .enumerate()
-                        .map(|(k, r)| {
-                            let label = if multi { format!("{name} {} ({})", k + 1, threads::name(r.color)) } else { name.clone() };
-                            let mut it = Item::stitches(label, vec![r]);
-                            it.group = multi.then_some(gid);
-                            it
-                        })
-                        .collect();
-                    self.add_items(parts, false);
-                    if first {
-                        self.doc_name = name;
-                    }
-                    self.fit_pending = true;
-                    self.add_recent(&path);
+                    let colors = l.runs.iter().map(|r| r.color).collect();
+                    self.colors_dlg = Some(ColorsDlg {
+                        data,
+                        format: fmt,
+                        name,
+                        path,
+                        loaded: l,
+                        colors,
+                        picking: None,
+                        cut_jumps: self.dst.saltos_corte,
+                    });
                 }
-                Err(e) => self.status = format!("Erro no PES: {e}"),
-            },
+                Err(e) => self.status = format!("Erro no {}: {e}", fmt.label()),
+            }
+            return;
+        }
+        match ext.as_str() {
             "svg" => match svgimp::import(&data) {
                 Ok(items) => {
                     self.status = format!("SVG importado: {} formas", items.len());
@@ -2755,14 +3009,24 @@ impl App {
 
     fn save_to(&mut self, purpose: Purpose, path: PathBuf) {
         self.rebuild();
+        let fmt = match purpose {
+            Purpose::ExportPes => Some(Format::Pes),
+            Purpose::ExportPec => Some(Format::Pec),
+            Purpose::ExportDst => Some(Format::Dst),
+            Purpose::ExportExp => Some(Format::Exp),
+            Purpose::ExportJef => Some(Format::Jef),
+            _ => None,
+        };
         let res = match purpose {
             Purpose::SaveProject => {
                 let p = self.project();
                 serde_json::to_vec_pretty(&p).map_err(|e| e.to_string()).and_then(|d| std::fs::write(&path, d).map_err(|e| e.to_string()))
             }
-            Purpose::ExportPes => std::fs::write(&path, pes::write_pes(&self.runs, &self.doc_name)).map_err(|e| e.to_string()),
-            Purpose::ExportPec => std::fs::write(&path, pes::write_pec(&self.runs, &self.doc_name)).map_err(|e| e.to_string()),
-            _ => Ok(()),
+            _ => match fmt {
+                Some(f) => formats::write(f, &self.runs, &self.doc_name, &self.dst)
+                    .and_then(|d| std::fs::write(&path, d).map_err(|e| e.to_string())),
+                None => Ok(()),
+            },
         };
         match res {
             Ok(()) => {
@@ -2776,7 +3040,21 @@ impl App {
                     self.remove_recovery();
                     self.add_recent(&path);
                 }
-                self.status = format!("Salvo: {}", path.display());
+                let mut status = format!("Salvo: {}", path.display());
+                if let Some(f) = fmt {
+                    let mut notes = Vec::new();
+                    if let Some(w) = formats::warning(f, &self.runs) {
+                        notes.push(w);
+                    }
+                    if !f.has_colors() {
+                        notes.push("o arquivo não guarda as cores: anote a ordem delas".into());
+                    }
+                    if !notes.is_empty() {
+                        status.push_str(" — ");
+                        status.push_str(&notes.join("; "));
+                    }
+                }
+                self.status = status;
             }
             Err(e) => self.status = format!("Erro ao salvar: {e}"),
         }
@@ -4250,7 +4528,7 @@ impl App {
                         ui.add(len_drag(&mut trims.minimo_mm, u).range(TRIM_MIN_RANGE.0..=TRIM_MIN_RANGE.1).speed(0.1));
                     });
                 });
-                ui.label(RichText::new("Vale para este desenho e para os próximos. Nos saltos sem corte a linha fica solta por cima do tecido, para cortar à mão. O PES leva esta escolha.").small().weak());
+                ui.label(RichText::new("Vale para este desenho e para os próximos. Nos saltos sem corte a linha fica solta por cima do tecido, para cortar à mão. O arquivo da máquina leva esta escolha.").small().weak());
                 trims = trims.clamped();
                 if trims != self.trims {
                     self.trims = trims;
@@ -4259,6 +4537,27 @@ impl App {
                         save_setting("cortes_de_linha", v);
                     }
                     self.changed();
+                }
+                ui.add_space(8.0);
+
+                ui.heading("Arquivos DST");
+                let mut dst = self.dst;
+                ui.checkbox(&mut dst.marcar_cortes, "Marcar os cortes com saltos seguidos");
+                ui.horizontal(|ui| {
+                    ui.label("Saltos seguidos que valem um corte");
+                    ui.add(egui::DragValue::new(&mut dst.saltos_corte).range(formats::CUT_JUMPS_RANGE.0..=formats::CUT_JUMPS_RANGE.1));
+                });
+                ui.label(
+                    RichText::new("O DST não tem um código de corte: a máquina corta quando encontra vários saltos seguidos. Use o número pedido pela sua máquina (3 na maioria).")
+                        .small()
+                        .weak(),
+                );
+                dst = dst.clamped();
+                if dst != self.dst {
+                    self.dst = dst;
+                    if let Ok(v) = serde_json::to_value(dst) {
+                        save_setting("dst", v);
+                    }
                 }
                 ui.add_space(8.0);
 
@@ -4765,7 +5064,9 @@ impl App {
                 Backspace if !m.command && !m.alt => self.run_action(Action::Delete),
                 Z if m.command && m.shift && !m.alt => self.run_action(Action::Redo),
                 Escape => {
-                    if self.welcome_open {
+                    if self.colors_dlg.is_some() {
+                        self.colors_dlg = None;
+                    } else if self.welcome_open {
                         self.welcome_open = false;
                     } else if self.recovery_open {
                         self.recovery_open = false;
@@ -4886,11 +5187,9 @@ impl App {
                         self.run_action(Action::ExportPes);
                         ui.close();
                     }
-                    if ui.button("⮊ Exportar PEC…").clicked() {
-                        let n = self.doc_name.clone();
-                        self.files.show_for(Purpose::ExportPec, &n);
-                        ui.close();
-                    }
+                    ui.menu_button("⮊ Exportar em outro formato", |ui| {
+                        self.export_other_menu(ui);
+                    });
                     ui.separator();
                     let mut allow = self.agent.is_some();
                     if ui
@@ -5068,7 +5367,7 @@ impl App {
             });
         });
         group(ui, "Importar", |ui| {
-            let tip = self.tip_with_key("PES, PEC, SVG, PNG, JPG", Action::Open);
+            let tip = self.tip_with_key("PES, PEC, DST, EXP, JEF, SVG, PNG, JPG", Action::Open);
             if big(ui, "⮈", "Importar", false).on_hover_text(tip).clicked() {
                 self.run_action(Action::Open);
             }
@@ -5147,11 +5446,30 @@ impl App {
             if big(ui, "⚙", "Bastidor", false).on_hover_text("Configurações do desenho").clicked() {
                 self.design_dlg = true;
             }
-            let tip = self.tip_with_key("Exportar PES", Action::ExportPes);
-            if big(ui, "⮊", "Salvar PES", false).on_hover_text(tip).clicked() {
+            let tip = self.tip_with_key("Exportar PES (botão direito: outros formatos)", Action::ExportPes);
+            let resp = big(ui, "⮊", "Salvar PES", false).on_hover_text(tip);
+            if resp.clicked() {
                 self.run_action(Action::ExportPes);
             }
+            resp.context_menu(|ui| {
+                self.export_other_menu(ui);
+            });
         });
+    }
+
+    fn export_other_menu(&mut self, ui: &mut egui::Ui) {
+        for (fmt, purpose) in [
+            (Format::Pec, Purpose::ExportPec),
+            (Format::Dst, Purpose::ExportDst),
+            (Format::Exp, Purpose::ExportExp),
+            (Format::Jef, Purpose::ExportJef),
+        ] {
+            if ui.button(format!("{}…", fmt.label())).on_hover_text(fmt.hint()).clicked() {
+                let n = self.doc_name.clone();
+                self.files.show_for(purpose, &n);
+                ui.close();
+            }
+        }
     }
 
     fn tab_image(&mut self, ui: &mut egui::Ui) {
@@ -7316,6 +7634,8 @@ impl App {
             self.trace_dlg = None;
         }
 
+        self.colors_dialog(ctx);
+
         if self.design_dlg {
             let mut open = true;
             egui::Window::new("Configurações do desenho").open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
@@ -7338,6 +7658,170 @@ impl App {
                 }
             });
             self.design_dlg = open;
+        }
+    }
+
+    fn colors_dialog(&mut self, ctx: &egui::Context) {
+        #[cfg(test)]
+        {
+            self.colors_open_rect = None;
+            self.colors_cancel_rect = None;
+        }
+        if self.colors_dlg.is_none() {
+            return;
+        }
+        let th = self.theme();
+        let mut open = true;
+        let mut confirm = false;
+        let mut cancel = false;
+        #[cfg(test)]
+        let mut open_rect = None;
+        #[cfg(test)]
+        let mut cancel_rect = None;
+        if let Some(d) = &mut self.colors_dlg {
+            egui::Window::new("Cores do bordado")
+                .open(&mut open)
+                .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+                .collapsible(false)
+                .resizable(false)
+                .show(ctx, |ui| {
+                    ui.set_width(570.0);
+                    ui.add(
+                        egui::Label::new(format!(
+                            "Arquivos {} não guardam as cores das linhas. Escolha a cor de cada parte, na ordem da costura.",
+                            d.format.label()
+                        ))
+                        .wrap(),
+                    );
+                    ui.add_space(6.0);
+                    ui.horizontal_top(|ui| {
+                        ui.vertical(|ui| {
+                            let (rect, _) = ui.allocate_exact_size(egui::vec2(260.0, 220.0), Sense::hover());
+                            let painter = ui.painter_at(rect);
+                            draw_colors_preview(&painter, rect, &d.loaded.runs, &d.colors, th);
+                            let total_pts: usize = d.loaded.runs.iter().map(|r| r.segs.iter().map(|s| s.len()).sum::<usize>()).sum();
+                            let parts_txt = if d.loaded.runs.len() == 1 { "1 parte".to_string() } else { format!("{} partes", d.loaded.runs.len()) };
+                            ui.label(RichText::new(format!("{} · {} pontos · {}", d.name, total_pts, parts_txt)).small().weak());
+                        });
+                        ui.add_space(8.0);
+                        ui.vertical(|ui| {
+                            ui.set_width(294.0);
+                            egui::ScrollArea::vertical()
+                                .id_salt("colors_dlg_list")
+                                .max_height(220.0)
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    for (k, r) in d.loaded.runs.iter().enumerate() {
+                                        let col = d.colors.get(k).copied().unwrap_or(r.color);
+                                        let pts: usize = r.segs.iter().map(|s| s.len()).sum();
+                                        let picked = d.picking == Some(k);
+                                        let row = ui.scope_builder(egui::UiBuilder::new().id_salt(("colors_row", k)).sense(Sense::click()), |ui| {
+                                            egui::Frame::NONE
+                                                .fill(if picked { th.row_sel } else { Color32::TRANSPARENT })
+                                                .inner_margin(4)
+                                                .corner_radius(3)
+                                                .show(ui, |ui| {
+                                                    ui.set_min_width((ui.available_width() - 8.0).max(0.0));
+                                                    ui.horizontal(|ui| {
+                                                        ui.add(egui::Label::new(RichText::new(format!("{}.", k + 1)).strong()).selectable(false));
+                                                        let (sr, _) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), Sense::hover());
+                                                        ui.painter().rect_filled(sr, 3.0, c32(col));
+                                                        ui.painter().rect_stroke(sr, 3.0, Stroke::new(1.0, Color32::from_gray(130)), StrokeKind::Inside);
+                                                        ui.add(egui::Label::new(format!("{:03} {}", col, threads::name(col))).selectable(false));
+                                                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                                            let pts_txt = if pts == 1 { "1 ponto".to_string() } else { format!("{pts} pontos") };
+                                                            ui.add(egui::Label::new(RichText::new(pts_txt).small().weak()).selectable(false));
+                                                        });
+                                                    });
+                                                });
+                                        });
+                                        if row.response.on_hover_text("Clique para escolher a cor desta parte").clicked() {
+                                            d.picking = if picked { None } else { Some(k) };
+                                        }
+                                    }
+                                });
+                        });
+                    });
+                    if let Some(idx) = d.picking {
+                        if idx < d.colors.len() {
+                            ui.add_space(4.0);
+                            ui.separator();
+                            let cur = d.colors[idx];
+                            ui.label(RichText::new(format!("Cor da parte {} ({:03} {}):", idx + 1, cur, threads::name(cur))).strong());
+                            let mut pick: Option<u8> = None;
+                            egui::Grid::new("colors_dlg_palette").spacing(egui::vec2(4.0, 4.0)).show(ui, |ui| {
+                                for i in 1..=64u8 {
+                                    let (rect, resp) = ui.allocate_exact_size(egui::vec2(24.0, 24.0), Sense::click());
+                                    ui.painter().rect_filled(rect, 2.0, c32(i));
+                                    let st = if i == cur { Stroke::new(2.5, SEL_BLUE) } else { Stroke::new(1.0, Color32::from_gray(150)) };
+                                    ui.painter().rect_stroke(rect, 2.0, st, StrokeKind::Inside);
+                                    if resp.on_hover_text(format!("{:03} {}", i, threads::name(i))).clicked() {
+                                        pick = Some(i);
+                                    }
+                                    if i % 16 == 0 {
+                                        ui.end_row();
+                                    }
+                                }
+                            });
+                            if let Some(c) = pick {
+                                d.colors[idx] = c;
+                                d.picking = None;
+                            }
+                        } else {
+                            d.picking = None;
+                        }
+                    }
+                    if d.format == Format::Dst {
+                        ui.add_space(6.0);
+                        let mut jumps = d.cut_jumps;
+                        let tip = "Quantos saltos seguidos no arquivo DST contam como corte de linha (3 na maioria das máquinas)";
+                        ui.horizontal(|ui| {
+                            ui.label("Saltos seguidos que valem um corte").on_hover_text(tip);
+                            ui.add(egui::DragValue::new(&mut jumps).range(formats::CUT_JUMPS_RANGE.0..=formats::CUT_JUMPS_RANGE.1)).on_hover_text(tip);
+                        });
+                        if jumps != d.cut_jumps {
+                            d.set_cut_jumps(jumps);
+                        }
+                    }
+                    ui.add_space(4.0);
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        if ui.button("Cores sugeridas").on_hover_text("Volta para as cores sugeridas pelo programa").clicked() {
+                            d.colors = (0..d.loaded.runs.len()).map(|k| formats::SUGGESTED[k % formats::SUGGESTED.len()]).collect();
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let r_cancel = ui.button("Cancelar");
+                            #[cfg(test)]
+                            {
+                                cancel_rect = Some(r_cancel.rect);
+                            }
+                            if r_cancel.clicked() {
+                                cancel = true;
+                            }
+                            let r_open = ui.button(RichText::new("Abrir").strong());
+                            #[cfg(test)]
+                            {
+                                open_rect = Some(r_open.rect);
+                            }
+                            if r_open.clicked() {
+                                confirm = true;
+                            }
+                        });
+                    });
+                });
+        }
+        #[cfg(test)]
+        {
+            self.colors_open_rect = open_rect;
+            self.colors_cancel_rect = cancel_rect;
+        }
+        if confirm {
+            if let Some(mut d) = self.colors_dlg.take() {
+                formats::recolor(&mut d.loaded.runs, &d.colors);
+                self.add_loaded(d.loaded, d.name, &d.path);
+            }
+        } else if cancel || !open {
+            self.colors_dlg = None;
         }
     }
 
@@ -8951,6 +9435,49 @@ fn dashed(painter: &egui::Painter, pts: &[Pos2], stroke: Stroke) {
                 on = !on;
             }
             t0 = t1;
+        }
+    }
+}
+
+fn draw_colors_preview(painter: &egui::Painter, rect: Rect, runs: &[Run], colors: &[u8], th: Theme) {
+    painter.rect_filled(rect, 3.0, th.fabric);
+    painter.rect_stroke(rect, 3.0, Stroke::new(1.0, th.border), StrokeKind::Inside);
+    let mut b = BBox::empty();
+    let mut total_pts = 0usize;
+    for r in runs {
+        for seg in &r.segs {
+            total_pts += seg.len();
+            for q in seg {
+                b.add(*q);
+            }
+        }
+    }
+    if !b.is_valid() {
+        return;
+    }
+    let s = ((rect.width() - 20.0) as f64 / b.w().max(0.1)).min((rect.height() - 20.0) as f64 / b.h().max(0.1));
+    let c = b.center();
+    let map = |q: P| rect.center() + egui::vec2(((q.x - c.x) * s) as f32, ((q.y - c.y) * s) as f32);
+    let stride = if total_pts > 20_000 { (total_pts + 19_999) / 20_000 } else { 1 };
+    for (k, r) in runs.iter().enumerate() {
+        let col = c32(colors.get(k).copied().unwrap_or(r.color));
+        for seg in &r.segs {
+            if seg.len() < 2 {
+                continue;
+            }
+            let pts: Vec<Pos2> = if stride == 1 {
+                seg.iter().map(|q| map(*q)).collect()
+            } else {
+                let last = seg.len() - 1;
+                seg.iter()
+                    .enumerate()
+                    .filter(|&(i, _)| i == 0 || i == last || i % stride == 0)
+                    .map(|(_, q)| map(*q))
+                    .collect()
+            };
+            if pts.len() >= 2 {
+                painter.add(egui::Shape::line(pts, Stroke::new(1.2, col)));
+            }
         }
     }
 }

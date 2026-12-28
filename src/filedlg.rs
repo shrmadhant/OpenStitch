@@ -10,31 +10,43 @@ pub enum Purpose {
     SaveProject,
     ExportPes,
     ExportPec,
+    ExportDst,
+    ExportExp,
+    ExportJef,
     TemplateImage,
 }
 
 impl Purpose {
     pub fn title(self) -> &'static str {
         match self {
-            Purpose::Import => "Importar (PES, PEC, SVG, PNG, JPG, projeto)",
+            Purpose::Import => "Importar (bordado, SVG, imagem ou projeto)",
             Purpose::OpenProject => "Abrir projeto",
             Purpose::SaveProject => "Salvar projeto",
             Purpose::ExportPes => "Exportar bordado PES",
             Purpose::ExportPec => "Exportar bordado PEC",
+            Purpose::ExportDst => "Exportar bordado DST",
+            Purpose::ExportExp => "Exportar bordado EXP",
+            Purpose::ExportJef => "Exportar bordado JEF",
             Purpose::TemplateImage => "Abrir imagem de fundo (modelo)",
         }
     }
     pub fn exts(self) -> &'static [&'static str] {
         match self {
-            Purpose::Import => &["pes", "pec", "svg", "png", "jpg", "jpeg", "bordado"],
+            Purpose::Import => &["pes", "pec", "dst", "exp", "jef", "svg", "png", "jpg", "jpeg", "bordado"],
             Purpose::OpenProject | Purpose::SaveProject => &["bordado"],
             Purpose::ExportPes => &["pes"],
             Purpose::ExportPec => &["pec"],
+            Purpose::ExportDst => &["dst"],
+            Purpose::ExportExp => &["exp"],
+            Purpose::ExportJef => &["jef"],
             Purpose::TemplateImage => &["png", "jpg", "jpeg"],
         }
     }
     pub fn saving(self) -> bool {
-        matches!(self, Purpose::SaveProject | Purpose::ExportPes | Purpose::ExportPec)
+        matches!(
+            self,
+            Purpose::SaveProject | Purpose::ExportPes | Purpose::ExportPec | Purpose::ExportDst | Purpose::ExportExp | Purpose::ExportJef
+        )
     }
 }
 

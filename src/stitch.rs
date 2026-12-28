@@ -457,67 +457,95 @@ fn parts_with_holes(items: &[Item], k: usize, above: &[usize]) -> Parts {
 }
 
 /// Collect the visible items into colour runs, joining pieces of the same
-/// colour, adding lock stitches and splitting long stitches.
+/// colour, adding lock stitches (not to stitches read from a file) and splitting long stitches.
 pub fn build_runs(items: &[Item], cache: &mut Cache, trims: &Trims) -> Vec<Run> {
     let trims = trims.clamped();
-    // collect pieces together with the index of the item they came from
-    let mut raw: Vec<(u8, Vec<(Vec<P>, usize)>)> = Vec::new();
+    // a piece of thread with the items it starts and ends in, whether the jump to it
+    // stays uncut, and whether each end is already tied (stitches read from a file)
+    struct Piece {
+        pts: Vec<P>,
+        owner: (usize, usize),
+        uncut: bool,
+        tied: (bool, bool),
+    }
+    let mut raw: Vec<(u8, Vec<Piece>)> = Vec::new();
     for (k, it) in items.iter().enumerate().filter(|(_, i)| i.visible) {
-        let parts = match holes_above(items, k) {
-            Some((key, above)) => cache.get_with(key, || parts_with_holes(items, k, &above)).clone(),
-            None => cache.get(it).clone(),
-        };
-        for (color, pieces) in parts {
-            let pieces: Vec<(Vec<P>, usize)> = pieces.into_iter().filter(|s| !s.is_empty()).map(|s| (s, k)).collect();
+        let mut push_color = |color: u8, pieces: Vec<Piece>| {
             if pieces.is_empty() {
-                continue;
+                return;
             }
             match raw.last_mut() {
                 Some((c, segs)) if *c == color => segs.extend(pieces),
                 _ => raw.push((color, pieces)),
+            }
+        };
+        if let Body::Stitches(runs) = &it.body {
+            for r in runs {
+                let mut pieces = Vec::new();
+                for (si, s) in r.segs.iter().enumerate() {
+                    if s.is_empty() {
+                        continue;
+                    }
+                    let uncut = !pieces.is_empty() && r.uncut.contains(&si);
+                    pieces.push(Piece { pts: s.clone(), owner: (k, k), uncut, tied: (r.tied, r.tied) });
+                }
+                push_color(r.color, pieces);
+            }
+        } else {
+            let parts = match holes_above(items, k) {
+                Some((key, above)) => cache.get_with(key, || parts_with_holes(items, k, &above)).clone(),
+                None => cache.get(it).clone(),
+            };
+            for (color, pieces) in parts {
+                let pieces = pieces.into_iter().filter(|s| !s.is_empty());
+                push_color(color, pieces.map(|pts| Piece { pts, owner: (k, k), uncut: false, tied: (false, false) }).collect());
             }
         }
     }
     cache.retain(items);
     let mut runs: Vec<Run> = Vec::with_capacity(raw.len());
     for (color, pieces) in raw {
-        // join pieces separated by a short gap; track start and end item owners
-        let mut joined: Vec<(Vec<P>, usize, usize)> = Vec::new();
-        for (s, owner) in pieces {
+        // join pieces separated by a short gap
+        let mut joined: Vec<Piece> = Vec::new();
+        for piece in pieces {
             if let Some(last) = joined.last_mut() {
-                if last.0.last().unwrap().dist(s[0]) <= CONNECT_GAP {
-                    last.0.extend(s);
-                    last.2 = owner;
+                if last.pts.last().unwrap().dist(piece.pts[0]) <= CONNECT_GAP {
+                    last.pts.extend(piece.pts);
+                    last.owner.1 = piece.owner.1;
+                    last.tied.1 = piece.tied.1;
                     continue;
                 }
             }
-            joined.push((s, owner, owner));
+            joined.push(piece);
         }
         let mut uncut: Vec<usize> = Vec::new();
         for k in 1..joined.len() {
-            let dist = joined[k - 1].0.last().unwrap().dist(joined[k].0[0]);
-            let diff_obj = joined[k - 1].2 != joined[k].1;
+            let dist = joined[k - 1].pts.last().unwrap().dist(joined[k].pts[0]);
+            let diff_obj = joined[k - 1].owner.1 != joined[k].owner.0;
             let want = match trims.quando {
                 TrimWhen::Always => true,
                 TrimWhen::BetweenObjects => diff_obj,
                 TrimWhen::Never => false,
             };
-            if !(want && dist >= trims.minimo_mm) {
+            if joined[k].uncut || !(want && dist >= trims.minimo_mm) {
                 uncut.push(k);
             }
         }
-        let segs = joined.into_iter().map(|(s, _, _)| finish_seg(&s)).collect();
-        runs.push(Run { color, segs, uncut });
+        let segs = joined.into_iter().map(|s| finish_seg(&s.pts, !s.tied.0, !s.tied.1)).collect();
+        runs.push(Run { color, segs, uncut, tied: true });
     }
     runs
 }
 
-fn finish_seg(s: &[P]) -> Vec<P> {
+fn finish_seg(s: &[P], lock_start: bool, lock_end: bool) -> Vec<P> {
     // drop near-duplicate points
     let mut pts: Vec<P> = Vec::with_capacity(s.len() + 6);
-    for q in s {
+    for (i, q) in s.iter().enumerate() {
         if pts.last().map_or(true, |l: &P| l.dist(*q) >= MIN_STITCH) {
             pts.push(*q);
+        } else if i == 1 && !lock_start {
+            // an imported piece may sew its first stitch right where the jump ended
+            pts.push(pts[0]);
         }
     }
     if pts.len() >= 2 {
@@ -526,10 +554,14 @@ fn finish_seg(s: &[P]) -> Vec<P> {
         let u = (pts[1] - s0).norm();
         let e = *pts.last().unwrap();
         let v = (pts[pts.len() - 2] - e).norm();
-        let mut out = vec![s0, s0 + u * LOCK_LEN, s0];
+        let mut out = vec![s0];
+        if lock_start {
+            out.extend([s0 + u * LOCK_LEN, s0]);
+        }
         out.extend_from_slice(&pts[1..]);
-        out.push(e + v * LOCK_LEN);
-        out.push(e);
+        if lock_end {
+            out.extend([e + v * LOCK_LEN, e]);
+        }
         pts = out;
     }
     // split long stitches
@@ -698,5 +730,52 @@ mod tests {
         let min_big = build_runs(&items, &mut cache, &Trims { quando: TrimWhen::Always, minimo_mm: 30.0 });
         assert_eq!(min_big[0].uncut, vec![1, 2]);
         assert_eq!(stats(&min_big).jumps, 0);
+    }
+
+    #[test]
+    fn imported_embroidery_keeps_its_points() {
+        let pts = vec![p(0.0, 0.0), p(0.5, 0.0), p(0.0, 0.0), p(3.0, 0.0), p(6.0, 1.0), p(5.5, 1.0), p(6.0, 1.0)];
+        let items = vec![Item::stitches("imp", vec![Run { tied: true, ..Run::new(5, vec![pts.clone()]) }])];
+        let runs = build_runs(&items, &mut Cache::default(), &Trims::default());
+        assert_eq!(runs[0].segs, vec![pts.clone()]);
+        // the first stitch right where the jump ended is kept too
+        let mut first_in_place = vec![pts[0]];
+        first_in_place.extend(pts);
+        let items = vec![Item::stitches("imp", vec![Run { tied: true, ..Run::new(5, vec![first_in_place.clone()]) }])];
+        let runs = build_runs(&items, &mut Cache::default(), &Trims::default());
+        assert_eq!(runs[0].segs, vec![first_in_place]);
+        // a shape turned into stitches in the program still gets its lock stitches
+        let items = vec![seg_item("conv", 5, vec![vec![p(0.0, 0.0), p(3.0, 0.0)]])];
+        let runs = build_runs(&items, &mut Cache::default(), &Trims::default());
+        assert_eq!(runs[0].segs[0].len(), 6);
+    }
+
+    #[test]
+    fn imported_uncut_jump_stays_uncut_under_always() {
+        // item 0 has an empty segment, an uncut jump (orig index 2) and a cut jump (orig index 3);
+        // item 1 (same colour) starts 10 mm after item 0
+        let run0 = Run {
+            color: 5,
+            segs: vec![
+                vec![p(0.0, 0.0), p(5.0, 0.0)],
+                vec![],
+                vec![p(15.0, 0.0), p(20.0, 0.0)],
+                vec![p(30.0, 0.0), p(35.0, 0.0)],
+            ],
+            uncut: vec![2],
+            tied: true,
+        };
+        let items = vec![
+            Item::stitches("imp0", vec![run0]),
+            seg_item("imp1", 5, vec![vec![p(45.0, 0.0), p(50.0, 0.0)]]),
+        ];
+        let mut cache = Cache::default();
+        let runs = build_runs(&items, &mut cache, &Trims { quando: TrimWhen::Always, minimo_mm: 2.0 });
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].segs.len(), 4);
+        assert_eq!(runs[0].uncut, vec![1]);
+        assert_eq!(stats(&runs).jumps, 2);
+        let stream = to_stream(&runs);
+        assert_eq!(crate::render::cut_points(&stream).len(), 2);
     }
 }

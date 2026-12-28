@@ -8,6 +8,7 @@ mod autosave;
 mod boolean;
 mod doc;
 mod filedlg;
+mod formats;
 mod geom;
 mod guided;
 mod keys;

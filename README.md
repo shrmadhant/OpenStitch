@@ -6,7 +6,7 @@ objeto por objeto e exporta arquivos **PES** para máquinas de bordar.
 
 ## O que ele faz
 
-- **Importa** PNG, JPG, SVG e PES/PEC (lê PES das versões 1 a 11).
+- **Importa** PNG, JPG, SVG e bordados PES, PEC, DST, EXP e JEF (lê PES das versões 1 a 11).
 - **Imagem para pontos**: transforma uma foto ou desenho em regiões de cor, já com pontos.
 - **SVG objeto por objeto**: cada parte do desenho vira um objeto separado, com os furos preservados.
 - **Texto**: cada letra é um objeto próprio, com cetim automático.
@@ -57,7 +57,7 @@ objeto por objeto e exporta arquivos **PES** para máquinas de bordar.
   - vista **Por cor** para arrastar cores inteiras de uma vez (a ordem dentro
     de cada cor é mantida).
 - **Simulador de pontos**, bastidor, desfazer/refazer.
-- **Exporta** PES (com bloco PEC) e salva o projeto em `.bordado` para continuar depois.
+- **Exporta** PES (com bloco PEC), PEC, DST, EXP e JEF, e salva o projeto em `.bordado` para continuar depois. Arquivos DST e EXP não guardam as cores das linhas, então o programa pede para escolhê-las ao abrir; as opções de corte do DST ficam em **Arquivo → Configurações → Arquivos DST**.
 
 - **Assistente de IA**: escreva um pedido dentro do programa e escolha o agente
   (Claude Code, Codex ou um comando seu); ele desenha na janela, ao vivo.
@@ -80,9 +80,9 @@ Os valores padrão de costura são os usuais para um tecido médio: ponto corrid
 de 2 mm, cetim de 2 mm com 4,5 linhas/mm, preenchimento de 4,5 linhas/mm com
 pontos de 4 mm a 45°, e letras com 5 linhas/mm.
 
-O OpenStitch é um projeto independente. PES é o nome de um formato de arquivo
-de bordado; o app lê e grava esse formato para funcionar com as máquinas, sem
-ligação com nenhum fabricante.
+O OpenStitch é um projeto independente. PES, PEC, DST, EXP e JEF são nomes de
+formatos de arquivo de bordado; o app lê e grava esses formatos para funcionar
+com as máquinas, sem ligação com nenhum fabricante.
 
 ## Instalar (release)
 
@@ -238,6 +238,7 @@ script para se encontrar nomes de outros programas ou marcas no pacote.
 | `src/stitch.rs` | geração de pontos (corrido, triplo, cetim, preenchimento, base) |
 | `src/satin_auto.rs` | cetim automático que segue a forma (linhas centrais e árvore de colunas) |
 | `src/pes.rs` | leitura e escrita de PES/PEC |
+| `src/formats.rs` | formatos DST, EXP e JEF e a lista de pontos comum |
 | `src/svgimp.rs` | importação de SVG |
 | `src/trace.rs` | imagem para regiões |
 | `src/text.rs` | texto a partir de fontes TrueType/OpenType |

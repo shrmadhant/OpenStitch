@@ -6,7 +6,7 @@
 use crate::doc::*;
 use crate::geom::*;
 use crate::prims::{ArcKind, Param, Prim};
-use crate::{guided, shapelib, pes, render, stitch, svgimp, text, threads, trace};
+use crate::{formats, guided, shapelib, render, stitch, svgimp, text, threads, trace};
 use serde_json::{json, Map, Value};
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
@@ -185,7 +185,8 @@ impl Server {
             "redimensionar_objetos" => self.t_resize(a),
             "espelhar_objetos" => self.t_mirror(a),
             "salvar_projeto" => self.t_save(a),
-            "exportar_pes" => self.t_export(a),
+            "exportar_pes" => self.t_export(a, Some(formats::Format::Pes)),
+            "exportar_bordado" => self.t_export(a, None),
             "estatisticas" => self.t_stats(),
             "previa" => self.t_preview(a),
             "desfazer" => self.t_undo(),
@@ -326,53 +327,87 @@ impl Server {
     fn t_open(&mut self, a: &Value) -> R {
         let path = resolve(&string(a, "caminho").ok_or("informe 'caminho'")?);
         let add = boolean(a, "adicionar").unwrap_or(false);
+        let block_colors: Option<Vec<u8>> = match a.get("cores_blocos") {
+            None | Some(Value::Null) => None,
+            Some(Value::Array(list)) => {
+                let mut v = Vec::with_capacity(list.len());
+                for x in list {
+                    let Some(n) = x.as_u64().filter(|n| (1..=64).contains(n)) else {
+                        return Err(format!("código de cor inválido em 'cores_blocos' ({x}): use números inteiros da cartela de 1 a 64 (veja listar_linhas)"));
+                    };
+                    v.push(n as u8);
+                }
+                Some(v)
+            }
+            Some(_) => return Err("'cores_blocos' deve ser uma lista de códigos de linha (números inteiros de 1 a 64)".into()),
+        };
+        let cut_jumps = opt_cut_jumps(a)?;
         let data = std::fs::read(&path).map_err(|e| format!("não foi possível ler {}: {e}", path.display()))?;
         let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
         let name = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "importado".into());
         let mut hoop = None;
         let mut guides = None;
         let mut trims = None;
-        let new: Vec<Item> = match ext.as_str() {
-            "pes" | "pec" => {
-                let l = pes::read_pes(&data)?;
-                let gid = if add { self.next_group() } else { 1 };
-                let multi = l.runs.len() > 1;
-                l.runs
-                    .into_iter()
+        let mut note = String::new();
+        let new: Vec<Item> = if let Some(fmt) = formats::Format::from_ext(&ext) {
+            let mut l = formats::read(fmt, &data, cut_jumps)?;
+            if let Some(cols) = &block_colors {
+                formats::recolor(&mut l.runs, cols);
+            }
+            if !l.colors_known {
+                let list: Vec<String> = l
+                    .runs
+                    .iter()
                     .enumerate()
-                    .map(|(k, r)| {
-                        let label = if multi { format!("{name} {} ({})", k + 1, threads::name(r.color)) } else { name.clone() };
-                        let mut it = Item::stitches(label, vec![r]);
-                        it.group = multi.then_some(gid);
-                        it
-                    })
-                    .collect()
+                    .map(|(k, r)| format!("{}º {} ({})", k + 1, r.color, threads::name(r.color)))
+                    .collect();
+                note = format!(
+                    " O arquivo {} não traz cores ({} bloco(s)); cores usadas: {}. Você pode trocar com 'cores_blocos' ao abrir ou com definir_cor.",
+                    fmt.label(),
+                    l.runs.len(),
+                    list.join(", ")
+                );
             }
-            "svg" => {
-                let mut items = svgimp::import(&data)?;
-                fit_into(&mut items, self.hoop);
-                items
-            }
-            "png" | "jpg" | "jpeg" => {
-                let img = image::load_from_memory(&data).map_err(|e| e.to_string())?.to_rgba8();
-                let mut o = trace::TraceOpts::default();
-                let aspect = img.height() as f64 / img.width().max(1) as f64;
-                o.width_mm = num(a, "largura_mm")?.unwrap_or((self.hoop.w * 0.8).min(self.hoop.h * 0.8 / aspect.max(0.01)).round());
-                if let Some(c) = num(a, "cores")? {
-                    o.colors = (c as usize).clamp(1, 12);
+            let gid = if add { self.next_group() } else { 1 };
+            let multi = l.runs.len() > 1;
+            l.runs
+                .into_iter()
+                .enumerate()
+                .map(|(k, r)| {
+                    let label = if multi { format!("{name} {} ({})", k + 1, threads::name(r.color)) } else { name.clone() };
+                    let mut it = Item::stitches(label, vec![r]);
+                    it.group = multi.then_some(gid);
+                    it
+                })
+                .collect()
+        } else {
+            match ext.as_str() {
+                "svg" => {
+                    let mut items = svgimp::import(&data)?;
+                    fit_into(&mut items, self.hoop);
+                    items
                 }
-                let mut items = trace::trace(&img, &o);
-                fit_into(&mut items, self.hoop);
-                items
+                "png" | "jpg" | "jpeg" => {
+                    let img = image::load_from_memory(&data).map_err(|e| e.to_string())?.to_rgba8();
+                    let mut o = trace::TraceOpts::default();
+                    let aspect = img.height() as f64 / img.width().max(1) as f64;
+                    o.width_mm = num(a, "largura_mm")?.unwrap_or((self.hoop.w * 0.8).min(self.hoop.h * 0.8 / aspect.max(0.01)).round());
+                    if let Some(c) = num(a, "cores")? {
+                        o.colors = (c as usize).clamp(1, 12);
+                    }
+                    let mut items = trace::trace(&img, &o);
+                    fit_into(&mut items, self.hoop);
+                    items
+                }
+                "bordado" | "json" => {
+                    let p: Project = serde_json::from_slice(&data).map_err(|e| format!("projeto inválido: {e}"))?;
+                    hoop = Some(p.hoop);
+                    guides = Some(p.guias);
+                    trims = Some(p.cortes.clamped());
+                    p.items
+                }
+                _ => return Err("tipo de arquivo não suportado (use .pes, .pec, .dst, .exp, .jef, .svg, .png, .jpg ou .bordado)".into()),
             }
-            "bordado" | "json" => {
-                let p: Project = serde_json::from_slice(&data).map_err(|e| format!("projeto inválido: {e}"))?;
-                hoop = Some(p.hoop);
-                guides = Some(p.guias);
-                trims = Some(p.cortes.clamped());
-                p.items
-            }
-            _ => return Err("tipo de arquivo não suportado (use .pes, .svg, .png, .jpg ou .bordado)".into()),
         };
         if new.is_empty() {
             return Err("o arquivo não tem nada para bordar".into());
@@ -392,7 +427,7 @@ impl Server {
             it.touch();
         }
         let nums = self.add(new)?;
-        Ok(vec![text_content(format!("{} aberto. {}", path.display(), self.summary_line(&nums)))])
+        Ok(vec![text_content(format!("{} aberto. {}{note}", path.display(), self.summary_line(&nums)))])
     }
 
     fn t_list(&mut self) -> R {
@@ -533,21 +568,52 @@ impl Server {
         Ok(vec![text_content(format!("Projeto salvo em {} (abre no OpenStitch para continuar editando).", path.display()))])
     }
 
-    fn t_export(&mut self, a: &Value) -> R {
+    fn t_export(&mut self, a: &Value, forced: Option<formats::Format>) -> R {
         if self.items.is_empty() {
             return Err("o desenho está vazio".into());
         }
-        let path = out_path(a, "pes")?;
+        let fmt = match forced {
+            Some(f) => f,
+            None => {
+                let raw = string(a, "caminho").ok_or("informe 'caminho' (onde gravar o arquivo de bordado)")?;
+                let path_fmt = resolve(&raw).extension().and_then(|e| formats::Format::from_ext(&e.to_string_lossy()));
+                match a.get("formato") {
+                    None | Some(Value::Null) => path_fmt.unwrap_or(formats::Format::Pes),
+                    Some(Value::String(s)) => {
+                        let f = formats::Format::from_ext(s).ok_or_else(|| format!("formato \"{s}\" desconhecido: use pes, pec, dst, exp ou jef"))?;
+                        if let Some(ef) = path_fmt {
+                            if ef != f {
+                                return Err(format!("a extensão .{} de 'caminho' não combina com 'formato' \"{}\"", ef.ext(), f.ext()));
+                            }
+                        }
+                        f
+                    }
+                    Some(_) => return Err("'formato' deve ser um texto: pes, pec, dst, exp ou jef".into()),
+                }
+            }
+        };
+        let marcar_cortes = opt_bool(a, "marcar_cortes")?.unwrap_or(true);
+        let saltos_corte = opt_cut_jumps(a)?;
+        let path = out_path(a, fmt.ext())?;
         let runs = self.runs();
         let st = stitch::stats(&runs);
         if st.stitches == 0 {
             return Err("o desenho não gerou pontos (verifique a costura dos objetos)".into());
         }
         let name = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| self.name.clone());
-        std::fs::write(&path, pes::write_pes(&runs, &name)).map_err(|e| format!("não foi possível gravar {}: {e}", path.display()))?;
-        let mut msg = format!("PES gravado em {}: {} pontos, {} cor(es), {:.1} × {:.1} mm.", path.display(), st.stitches, st.colors, st.bbox.w(), st.bbox.h());
+        let dst = formats::DstOpts { marcar_cortes, saltos_corte };
+        let data = formats::write(fmt, &runs, &name, &dst)?;
+        std::fs::write(&path, data).map_err(|e| format!("não foi possível gravar {}: {e}", path.display()))?;
+        let mut msg = format!("{} gravado em {}: {} pontos, {} cor(es), {:.1} × {:.1} mm.", fmt.label(), path.display(), st.stitches, st.colors, st.bbox.w(), st.bbox.h());
         if !self.fits(&st.bbox) {
             msg.push_str(&format!(" Atenção: o desenho passa do bastidor de {} × {} mm.", self.hoop.w, self.hoop.h));
+        }
+        if let Some(w) = formats::warning(fmt, &runs) {
+            msg.push_str(&format!(" Atenção: {w}"));
+        }
+        if !fmt.has_colors() {
+            let list: Vec<String> = runs.iter().enumerate().map(|(k, r)| format!("{}º {} ({})", k + 1, r.color, threads::name(r.color))).collect();
+            msg.push_str(&format!(" O formato {} não guarda as cores; ordem das linhas na máquina: {}.", fmt.label(), list.join(", ")));
         }
         Ok(vec![text_content(msg)])
     }
@@ -1888,6 +1954,21 @@ fn opt_bool(a: &Value, key: &str) -> Result<Option<bool>, String> {
     }
 }
 
+fn opt_cut_jumps(a: &Value) -> Result<u32, String> {
+    match a.get("saltos_corte") {
+        None | Some(Value::Null) => Ok(formats::CUT_JUMPS_DEFAULT),
+        Some(v) => {
+            let n = v.as_u64().ok_or_else(|| {
+                format!("'saltos_corte' deve ser um número inteiro entre {} e {}", formats::CUT_JUMPS_RANGE.0, formats::CUT_JUMPS_RANGE.1)
+            })?;
+            if !(formats::CUT_JUMPS_RANGE.0 as u64..=formats::CUT_JUMPS_RANGE.1 as u64).contains(&n) {
+                return Err(format!("'saltos_corte' deve ficar entre {} e {}", formats::CUT_JUMPS_RANGE.0, formats::CUT_JUMPS_RANGE.1));
+            }
+            Ok(n as u32)
+        }
+    }
+}
+
 fn round1(v: f64) -> f64 {
     (v * 10.0).round() / 10.0
 }
@@ -2114,8 +2195,18 @@ pub fn tools() -> Vec<Value> {
         ),
         tool(
             "abrir",
-            "Abre um arquivo: .pes (bordado pronto), .svg (vetores viram objetos), .png/.jpg (a imagem é convertida em regiões de cor) ou .bordado (projeto).",
-            schema(json!({"caminho": {"type": "string"}, "adicionar": {"type": "boolean", "description": "Acrescenta ao desenho atual em vez de substituir."}, "largura_mm": {"type": "number", "description": "Imagens: largura do resultado."}, "cores": {"type": "integer", "description": "Imagens: número de cores (1-12, padrão 6)."}}), &["caminho"]),
+            "Abre um arquivo: .pes, .pec, .dst, .exp, .jef (bordado pronto), .svg (vetores viram objetos), .png/.jpg (a imagem é convertida em regiões de cor) ou .bordado (projeto).",
+            schema(
+                json!({
+                    "caminho": {"type": "string"},
+                    "adicionar": {"type": "boolean", "description": "Acrescenta ao desenho atual em vez de substituir."},
+                    "largura_mm": {"type": "number", "description": "Imagens: largura do resultado."},
+                    "cores": {"type": "integer", "description": "Imagens: número de cores (1-12, padrão 6)."},
+                    "cores_blocos": {"type": "array", "items": {"type": "integer", "minimum": 1, "maximum": 64}, "description": "DST/EXP (sem cores): códigos das cores dos blocos (1-64) na ordem de costura."},
+                    "saltos_corte": {"type": "integer", "minimum": 1, "maximum": 10, "description": "DST: quantos saltos seguidos contam como corte de linha (1-10, padrão 3)."}
+                }),
+                &["caminho"],
+            ),
         ),
         tool(
             "listar_formas",
@@ -2306,14 +2397,28 @@ pub fn tools() -> Vec<Value> {
             ),
         ),
         tool("salvar_projeto", "Grava o projeto (.bordado) para continuar editando no OpenStitch.", save(".bordado")),
+        tool(
+            "exportar_bordado",
+            "Grava o bordado para a máquina em PES, PEC, DST, EXP ou JEF (formato por 'formato' ou pela extensão de 'caminho'; padrão PES). Nunca substitui um arquivo existente sem sobrescrever=true.",
+            schema(
+                json!({
+                    "caminho": {"type": "string", "description": "Arquivo de bordado a gravar (caminho absoluto, ~/... ou relativo à pasta atual)."},
+                    "formato": {"type": "string", "enum": ["pes", "pec", "dst", "exp", "jef"], "description": "Formato de saída (quando omitido, vem da extensão de 'caminho' ou PES)."},
+                    "sobrescrever": {"type": "boolean", "description": "Substituir se já existir (padrão false)."},
+                    "marcar_cortes": {"type": "boolean", "description": "DST: marca os cortes de linha com saltos seguidos (padrão true)."},
+                    "saltos_corte": {"type": "integer", "minimum": 1, "maximum": 10, "description": "DST: quantos saltos seguidos marcam um corte (1-10, padrão 3)."}
+                }),
+                &["caminho"],
+            ),
+        ),
         tool("exportar_pes", "Grava o bordado em PES para a máquina de bordar. Nunca substitui um arquivo existente sem sobrescrever=true.", save(".pes")),
     ]
 }
 
 const LIVE_ON: &str = "Conectado à janela aberta do OpenStitch: cada mudança aparece na tela da pessoa e pode ser desfeita com Ctrl+Z.";
-const LIVE_OFF: &str = "A janela do OpenStitch não está aberta, ou não permite o agente (Arquivo → Permitir agente de IA): trabalhando num desenho separado, sem janela. Grave com exportar_pes ou salvar_projeto.";
+const LIVE_OFF: &str = "A janela do OpenStitch não está aberta, ou não permite o agente (Arquivo → Permitir agente de IA): trabalhando num desenho separado, sem janela. Grave com exportar_bordado, exportar_pes ou salvar_projeto.";
 
-const INSTRUCTIONS: &str = "OpenStitch cria matrizes de bordado. Comece com 'ajuda' (boas práticas) e 'conexao' (se a janela do app está aberta, o trabalho aparece ao vivo nela e o desenho dela é o que você edita; então não chame novo_desenho sem a pessoa pedir, para não apagar o que ela fez). Sem janela, comece com 'novo_desenho'. Desenhe com adicionar_svg (o mais expressivo), adicionar_forma e adicionar_texto; ajuste com definir_costura e definir_cor; confira com previa e estatisticas; grave com exportar_pes. Medidas em mm, (0,0) no centro do bastidor, y para baixo.";
+const INSTRUCTIONS: &str = "OpenStitch cria matrizes de bordado. Comece com 'ajuda' (boas práticas) e 'conexao' (se a janela do app está aberta, o trabalho aparece ao vivo nela e o desenho dela é o que você edita; então não chame novo_desenho sem a pessoa pedir, para não apagar o que ela fez). Sem janela, comece com 'novo_desenho'. Desenhe com adicionar_svg (o mais expressivo), adicionar_forma e adicionar_texto; ajuste com definir_costura e definir_cor; confira com previa e estatisticas; grave com exportar_bordado (PES, PEC, DST, EXP ou JEF) ou exportar_pes. Medidas em mm, (0,0) no centro do bastidor, y para baixo.";
 
 const GUIDE: &str = "\
 GUIA DO OPENSTITCH PARA AGENTES
@@ -2343,12 +2448,13 @@ Boas práticas de bordado
 - Confira sempre com previa (veja se há buracos, peças fora do lugar, cores erradas; use cortes/saltos para checar os cortes de linha e imagem_fundo para comparar com uma referência) e com estatisticas (cabe no bastidor? quantos pontos? Até ~30-40 mil pontos é um bordado médio).
 
 Arquivos
-- exportar_pes grava para a máquina; salvar_projeto grava o projeto editável (.bordado) que abre no OpenStitch.
+- exportar_bordado grava para a máquina em PES, PEC, DST, EXP ou JEF (exportar_pes continua valendo para PES); abrir também lê esses formatos (em DST/EXP, que não guardam cores, use cores_blocos ou definir_cor). salvar_projeto grava o projeto editável (.bordado) que abre no OpenStitch.
 - Nenhum arquivo existente é substituído sem \"sobrescrever\": true.";
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pes;
 
     fn call(srv: &mut Server, id: u64, name: &str, args: Value) -> Value {
         let r = srv.handle(&json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": name, "arguments": args}})).expect("answer");
@@ -2781,5 +2887,69 @@ mod tests {
         // old project JSON without `cortes` opens with the default
         let old: Project = serde_json::from_str(r#"{"format": "bordado-1", "hoop": {"w": 100, "h": 100}, "items": []}"#).unwrap();
         assert_eq!(old.cortes, Trims::default());
+    }
+
+    #[test]
+    fn export_and_open_formats() {
+        let mut srv = Server::default();
+        assert!(tools().iter().any(|t| t["name"] == "exportar_bordado"));
+        ok(&mut srv, 1, "adicionar_forma", json!({"tipo": "retangulo", "largura": 12, "altura": 12, "x": -15, "cor": 5}));
+        ok(&mut srv, 2, "adicionar_forma", json!({"tipo": "retangulo", "largura": 12, "altura": 12, "x": 15, "cor": 2}));
+
+        // format inferred from .dst extension; answer lists colours in order
+        let f_dst = tmp("saida_fmt.dst");
+        let _ = std::fs::remove_file(&f_dst);
+        let msg = ok(&mut srv, 3, "exportar_bordado", json!({"caminho": f_dst.to_string_lossy()}));
+        assert!(msg.contains("DST") && msg.contains("Vermelho") && msg.contains("Azul"), "{msg}");
+        assert!(f_dst.exists());
+
+        // must not overwrite without sobrescrever
+        assert_eq!(call(&mut srv, 4, "exportar_bordado", json!({"caminho": f_dst.to_string_lossy()}))["isError"], true);
+
+        // mismatched format and extension, unknown format, bad saltos_corte
+        assert!(srv.call("exportar_bordado", &json!({"caminho": f_dst.to_string_lossy(), "formato": "jef", "sobrescrever": true})).is_err());
+        assert!(srv.call("exportar_bordado", &json!({"caminho": tmp("x").to_string_lossy(), "formato": "xyz"})).is_err());
+        assert!(srv.call("exportar_bordado", &json!({"caminho": f_dst.to_string_lossy(), "saltos_corte": 0, "sobrescrever": true})).is_err());
+        assert!(srv.call("exportar_bordado", &json!({"caminho": f_dst.to_string_lossy(), "saltos_corte": 11, "sobrescrever": true})).is_err());
+        assert!(srv.call("exportar_bordado", &json!({"caminho": f_dst.to_string_lossy(), "saltos_corte": 2.5, "sobrescrever": true})).is_err());
+
+        // no extension and no formato defaults to PES
+        let f_bare = tmp("saida_padrao");
+        let f_bare_pes = tmp("saida_padrao.pes");
+        let _ = std::fs::remove_file(&f_bare_pes);
+        let msg = ok(&mut srv, 5, "exportar_bordado", json!({"caminho": f_bare.to_string_lossy()}));
+        assert!(msg.contains("PES") && f_bare_pes.exists(), "{msg}");
+
+        // open DST without cores_blocos: reports blocks, used colours and how to change them
+        let mut other = Server::default();
+        let msg = ok(&mut other, 6, "abrir", json!({"caminho": f_dst.to_string_lossy()}));
+        assert!(msg.contains("2 bloco") && msg.contains("cores_blocos") && msg.contains("definir_cor"), "{msg}");
+
+        // open DST with cores_blocos applies the requested colours
+        let msg = ok(&mut other, 7, "abrir", json!({"caminho": f_dst.to_string_lossy(), "cores_blocos": [11, 7]}));
+        assert!(msg.contains("Ouro escuro") && msg.contains("Magenta"), "{msg}");
+        assert_eq!(other.items.len(), 2);
+        assert_eq!(other.items[0].colors(), vec![11]);
+        assert_eq!(other.items[1].colors(), vec![7]);
+
+        // bad params on abrir
+        assert!(other.call("abrir", &json!({"caminho": f_dst.to_string_lossy(), "cores_blocos": [0]})).is_err());
+        assert!(other.call("abrir", &json!({"caminho": f_dst.to_string_lossy(), "cores_blocos": [65]})).is_err());
+        assert!(other.call("abrir", &json!({"caminho": f_dst.to_string_lossy(), "cores_blocos": [1.5]})).is_err());
+        assert!(other.call("abrir", &json!({"caminho": f_dst.to_string_lossy(), "cores_blocos": "vermelho"})).is_err());
+        assert!(other.call("abrir", &json!({"caminho": f_dst.to_string_lossy(), "saltos_corte": 0})).is_err());
+        assert!(other.call("abrir", &json!({"caminho": f_dst.to_string_lossy(), "saltos_corte": 15})).is_err());
+
+        // old project JSON without `uncut` on Run opens cleanly, and `uncut` round-trips when present
+        let old: Project = serde_json::from_str(
+            r#"{"format":"bordado-1","hoop":{"w":100,"h":100},"items":[{"name":"imp","visible":true,"body":{"Stitches":[{"color":5,"segs":[[{"x":0.0,"y":0.0},{"x":5.0,"y":0.0}]]}]}}]}"#,
+        )
+        .unwrap();
+        let Body::Stitches(runs) = &old.items[0].body else { panic!() };
+        assert!(runs[0].uncut.is_empty());
+
+        let with_uncut = Run { color: 5, segs: vec![vec![p(0.0, 0.0), p(5.0, 0.0)], vec![p(15.0, 0.0), p(20.0, 0.0)]], uncut: vec![1], tied: false };
+        let back: Run = serde_json::from_str(&serde_json::to_string(&with_uncut).unwrap()).unwrap();
+        assert_eq!(back.uncut, vec![1]);
     }
 }

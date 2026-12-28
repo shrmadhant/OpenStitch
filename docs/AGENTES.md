@@ -144,7 +144,7 @@ de `adicionar_svg`.
 | `ajuda` | guia e boas práticas de bordado; leia antes de começar | — |
 | `conexao` | diz se está ligado à janela aberta | — |
 | `novo_desenho` | desenho vazio | `largura_bastidor`, `altura_bastidor`, `nome` |
-| `abrir` | abre .pes, .svg, .png/.jpg (vira regiões de cor) ou .bordado | `caminho*`, `adicionar`, `cores`, `largura_mm` |
+| `abrir` | abre .pes, .pec, .dst, .exp, .jef, .svg, .png/.jpg (vira regiões de cor) ou .bordado | `caminho*`, `adicionar`, `cores`, `largura_mm`, `cores_blocos`, `saltos_corte` |
 | `listar_objetos` | objetos com número, tipo, cores, centro, tamanho, costura | — |
 | `listar_formas` | biblioteca de formas prontas por categoria (básicas, estrelas, corações, setas, molduras, flores, folhas, animais, enfeites e as do usuário), com o `nome` para usar em `adicionar_forma` | `categoria`, `busca` |
 | `adicionar_svg` | desenha com SVG; cada caminho vira um objeto | `svg*`, `largura_mm`, `centro_x`, `centro_y`, `nome`, `agrupar`, `costura` |
@@ -184,6 +184,7 @@ de `adicionar_svg`.
 | `cortes_de_linha` | consulta ou muda quando a máquina corta a linha nos saltos (sem corte, a linha fica para aparar à mão; cada corte toma tempo) | `quando` (`sempre`/`entre_objetos`/`nunca`), `minimo_mm` (2–50) |
 | `previa` | imagem PNG do bordado (com visual realista ajustável, cortes/saltos e imagem de fundo opcional para comparação) | `realista`, `largura_px`, `area` (desenho/bastidor), `espessura_linha_mm`, `brilho`, `luz_graus`, `cortes`, `saltos`, `imagem_fundo` (`caminho*`, `largura_mm`, `centro_x`, `centro_y`, `opacidade`, `por_cima`), `salvar_em`, `sobrescrever` |
 | `salvar_projeto` | grava o projeto editável (.bordado) | `caminho*`, `sobrescrever` |
+| `exportar_bordado` | grava o bordado em PES, PEC, DST, EXP ou JEF para a máquina (formato por `formato` ou pela extensão; padrão PES) | `caminho*`, `formato`, `sobrescrever`, `marcar_cortes`, `saltos_corte` |
 | `exportar_pes` | grava o PES para a máquina | `caminho*`, `sobrescrever` |
 
 `objetos` aceita uma lista de números (`[1, 3]`) ou `"todos"` (que deixa de fora

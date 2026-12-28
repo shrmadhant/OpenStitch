@@ -49,8 +49,10 @@ description: Cores da cartela, ordem de costura, conferência (prévia e estatí
 - `centralizar` leva o desenho para o centro do bastidor.
 
 ## Gravar
-- `exportar_pes` com `caminho` (a extensão é acrescentada): o arquivo para a
-  máquina de bordar.
+- `exportar_bordado` com `caminho` e `formato` opcional (`pes`, `pec`, `dst`,
+  `exp` ou `jef`; sem `formato`, usa a extensão ou PES): o arquivo para a
+  máquina (`exportar_pes` continua valendo para PES). Em DST e EXP, o arquivo
+  não guarda cores, então repasse à pessoa a ordem das linhas retornada.
 - `salvar_projeto`: o projeto editável (.bordado), que abre no OpenStitch.
 - A pasta precisa existir. Um arquivo existente só é substituído com
   `sobrescrever: true`, e só se a pessoa pedir.

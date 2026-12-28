@@ -174,13 +174,16 @@ pub struct Run {
     pub color: u8,
     pub segs: Vec<Vec<P>>,
     /// indices of `segs` reached by a plain jump without cutting the thread
-    #[serde(skip)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub uncut: Vec<usize>,
+    /// read from an embroidery file: sewn as it is, without new lock stitches
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tied: bool,
 }
 
 impl Run {
     pub fn new(color: u8, segs: Vec<Vec<P>>) -> Run {
-        Run { color, segs, uncut: Vec::new() }
+        Run { color, segs, uncut: Vec::new(), tied: false }
     }
 }
 
