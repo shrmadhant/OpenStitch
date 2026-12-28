@@ -50,9 +50,12 @@ description: Cores da cartela, ordem de costura, conferência (prévia e estatí
 
 ## Gravar
 - `exportar_bordado` com `caminho` e `formato` opcional (`pes`, `pec`, `dst`,
-  `exp` ou `jef`; sem `formato`, usa a extensão ou PES): o arquivo para a
+  `exp`, `jef`, `hus`, `shv`, `pcs`, `sew` ou `xxx`; sem
+  `formato`, usa a extensão ou PES; `phc` é somente leitura): o arquivo para a
   máquina (`exportar_pes` continua valendo para PES). Em DST e EXP, o arquivo
   não guarda cores, então repasse à pessoa a ordem das linhas retornada.
+- `converter_pasta` converte todos os bordados de uma pasta para outro formato
+  gravável em `convertidos-<ext>`, sem substituir arquivos.
 - `salvar_projeto`: o projeto editável (.bordado), que abre no OpenStitch.
 - A pasta precisa existir. Um arquivo existente só é substituído com
   `sobrescrever: true`, e só se a pessoa pedir.

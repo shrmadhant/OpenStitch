@@ -38,13 +38,17 @@ pub(crate) fn to_units(runs: &[Run]) -> Vec<Run> {
         }
     }
     let c = if b.is_valid() { b.center() } else { p(0.0, 0.0) };
+    // the centre is rounded to whole units first, so points already on the
+    // 0.1 mm grid keep their exact spacing (an odd width would otherwise
+    // put the centre half a unit off and stretch the design by one unit)
+    let c = p((c.x * 10.0).round(), (c.y * 10.0).round());
     runs.iter()
         .map(|r| Run {
             color: r.color,
             segs: r
                 .segs
                 .iter()
-                .map(|s| s.iter().map(|q| p(((q.x - c.x) * 10.0).round(), ((q.y - c.y) * 10.0).round())).collect())
+                .map(|s| s.iter().map(|q| p((q.x * 10.0).round() - c.x, (q.y * 10.0).round() - c.y)).collect())
                 .collect(),
             uncut: r.uncut.clone(),
             tied: r.tied,
@@ -336,7 +340,16 @@ pub fn read_pes(data: &[u8]) -> Result<Loaded, String> {
     }
     let cc = data[pec + 48] as usize + 1;
     let colors: Vec<u8> = data[pec + 49..pec + 49 + cc.min(255)].to_vec();
-    let mut i = pec + 532;
+    let runs = decode_pec_stitches(data, pec + 532, &colors)?;
+    Ok(Loaded { runs, version, colors_known: true })
+}
+
+/// Decode a PEC stitch block starting at `stitch_off` using 64-colour chart indices.
+pub(crate) fn decode_pec_stitches(data: &[u8], stitch_off: usize, colors: &[u8]) -> Result<Vec<Run>, String> {
+    if stitch_off > data.len() {
+        return Err("bloco PEC fora do arquivo".into());
+    }
+    let mut i = stitch_off;
     let rd = |i: &mut usize| -> Option<u8> {
         let v = data.get(*i).copied();
         *i += 1;
@@ -344,6 +357,7 @@ pub fn read_pes(data: &[u8]) -> Result<Loaded, String> {
     };
     let mut cmds = Vec::new();
     let (mut x, mut y) = (0i64, 0i64);
+    let mut has_trim = false;
     let mut guard = 0usize;
     loop {
         guard += 1;
@@ -377,17 +391,27 @@ pub fn read_pes(data: &[u8]) -> Result<Loaded, String> {
         x += dx as i64;
         y += dy as i64;
         let here = p(x as f64, y as f64);
-        if (fx | fy) != 0 {
-            cmds.push(Cmd::Jump(here, true));
+        let fl = fx | fy;
+        if fl != 0 {
+            let trim = (fl & 0x20) != 0;
+            has_trim |= trim;
+            cmds.push(Cmd::Jump(here, trim));
         } else {
             cmds.push(Cmd::Stitch(here));
         }
     }
-    let runs = crate::formats::from_list(&cmds, &colors);
+    if !has_trim {
+        for c in &mut cmds {
+            if let Cmd::Jump(_, cut) = c {
+                *cut = true;
+            }
+        }
+    }
+    let runs = crate::formats::from_list(&cmds, colors);
     if runs.is_empty() {
         return Err("nenhum ponto encontrado".into());
     }
-    Ok(Loaded { runs, version, colors_known: true })
+    Ok(runs)
 }
 
 fn sign7(v: u8) -> i32 {

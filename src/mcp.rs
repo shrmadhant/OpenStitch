@@ -6,7 +6,7 @@
 use crate::doc::*;
 use crate::geom::*;
 use crate::prims::{ArcKind, Param, Prim};
-use crate::{formats, guided, shapelib, render, stitch, svgimp, text, threads, trace};
+use crate::{batch, formats, guided, shapelib, render, stitch, svgimp, text, threads, trace, vector};
 use serde_json::{json, Map, Value};
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
@@ -187,6 +187,7 @@ impl Server {
             "salvar_projeto" => self.t_save(a),
             "exportar_pes" => self.t_export(a, Some(formats::Format::Pes)),
             "exportar_bordado" => self.t_export(a, None),
+            "converter_pasta" => self.t_convert_folder(a),
             "estatisticas" => self.t_stats(),
             "previa" => self.t_preview(a),
             "desfazer" => self.t_undo(),
@@ -387,7 +388,13 @@ impl Server {
                     fit_into(&mut items, self.hoop);
                     items
                 }
-                "png" | "jpg" | "jpeg" => {
+                "wmf" | "emf" => {
+                    let svg = if ext == "wmf" { vector::wmf_to_svg(&data)? } else { vector::emf_to_svg(&data)? };
+                    let mut items = svgimp::import(svg.as_bytes())?;
+                    fit_into(&mut items, self.hoop);
+                    items
+                }
+                "png" | "jpg" | "jpeg" | "bmp" | "gif" | "tif" | "tiff" | "webp" => {
                     let img = image::load_from_memory(&data).map_err(|e| e.to_string())?.to_rgba8();
                     let mut o = trace::TraceOpts::default();
                     let aspect = img.height() as f64 / img.width().max(1) as f64;
@@ -406,7 +413,13 @@ impl Server {
                     trims = Some(p.cortes.clamped());
                     p.items
                 }
-                _ => return Err("tipo de arquivo não suportado (use .pes, .pec, .dst, .exp, .jef, .svg, .png, .jpg ou .bordado)".into()),
+                _ => {
+                    let fmts: Vec<String> = formats::Format::ALL.iter().map(|f| format!(".{}", f.ext())).collect();
+                    return Err(format!(
+                        "tipo de arquivo não suportado (use {}, .svg, .wmf, .emf, .png, .jpg, .bmp, .gif, .tiff, .webp ou .bordado)",
+                        fmts.join(", ")
+                    ));
+                }
             }
         };
         if new.is_empty() {
@@ -572,6 +585,9 @@ impl Server {
         if self.items.is_empty() {
             return Err("o desenho está vazio".into());
         }
+        let writable_list = || -> String {
+            formats::Format::ALL.iter().copied().filter(|f| f.can_write()).map(|f| f.ext()).collect::<Vec<_>>().join(", ")
+        };
         let fmt = match forced {
             Some(f) => f,
             None => {
@@ -580,7 +596,7 @@ impl Server {
                 match a.get("formato") {
                     None | Some(Value::Null) => path_fmt.unwrap_or(formats::Format::Pes),
                     Some(Value::String(s)) => {
-                        let f = formats::Format::from_ext(s).ok_or_else(|| format!("formato \"{s}\" desconhecido: use pes, pec, dst, exp ou jef"))?;
+                        let f = formats::Format::from_ext(s).ok_or_else(|| format!("formato \"{s}\" desconhecido: use {}", writable_list()))?;
                         if let Some(ef) = path_fmt {
                             if ef != f {
                                 return Err(format!("a extensão .{} de 'caminho' não combina com 'formato' \"{}\"", ef.ext(), f.ext()));
@@ -588,10 +604,13 @@ impl Server {
                         }
                         f
                     }
-                    Some(_) => return Err("'formato' deve ser um texto: pes, pec, dst, exp ou jef".into()),
+                    Some(_) => return Err(format!("'formato' deve ser um texto: {}", writable_list())),
                 }
             }
         };
+        if !fmt.can_write() {
+            return Err(format!("o formato {} só pode ser aberto (não é gravado); use: {}", fmt.label(), writable_list()));
+        }
         let marcar_cortes = opt_bool(a, "marcar_cortes")?.unwrap_or(true);
         let saltos_corte = opt_cut_jumps(a)?;
         let path = out_path(a, fmt.ext())?;
@@ -614,6 +633,39 @@ impl Server {
         if !fmt.has_colors() {
             let list: Vec<String> = runs.iter().enumerate().map(|(k, r)| format!("{}º {} ({})", k + 1, r.color, threads::name(r.color))).collect();
             msg.push_str(&format!(" O formato {} não guarda as cores; ordem das linhas na máquina: {}.", fmt.label(), list.join(", ")));
+        }
+        Ok(vec![text_content(msg)])
+    }
+
+    fn t_convert_folder(&mut self, a: &Value) -> R {
+        let raw_dir = string(a, "pasta").ok_or("informe 'pasta' (caminho da pasta com os arquivos de bordado)")?;
+        let dir = resolve(&raw_dir);
+        let raw_fmt = string(a, "formato").ok_or("informe 'formato' (formato de saída, ex.: dst, pes, jef)")?;
+        let writable_list = || -> String {
+            formats::Format::ALL.iter().copied().filter(|f| f.can_write()).map(|f| f.ext()).collect::<Vec<_>>().join(", ")
+        };
+        let to = formats::Format::from_ext(&raw_fmt)
+            .ok_or_else(|| format!("formato \"{raw_fmt}\" desconhecido: use {}", writable_list()))?;
+        if !to.can_write() {
+            return Err(format!("o formato {} só pode ser aberto (não é gravado); use: {}", to.label(), writable_list()));
+        }
+        let marcar_cortes = opt_bool(a, "marcar_cortes")?.unwrap_or(true);
+        let saltos_corte = opt_cut_jumps(a)?;
+        let dst = formats::DstOpts { marcar_cortes, saltos_corte };
+        let report = batch::convert_folder(&dir, to, &dst)?;
+        let mut msg = report.summary();
+        let failed: Vec<String> = report
+            .items
+            .iter()
+            .filter_map(|it| {
+                let err = it.error.as_deref()?;
+                let name = it.source.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| it.source.display().to_string());
+                Some(format!("- {name}: {err}"))
+            })
+            .collect();
+        if !failed.is_empty() {
+            msg.push_str("\nNão convertidos:\n");
+            msg.push_str(&failed.join("\n"));
         }
         Ok(vec![text_content(msg)])
     }
@@ -2186,6 +2238,9 @@ pub fn tools() -> Vec<Value> {
     }
     let mut def_props = Map::new();
     def_props.insert("objetos".into(), objetos());
+    let all_emb: Vec<&str> = formats::Format::ALL.iter().map(|f| f.label()).collect();
+    let writable_exts: Vec<&str> = formats::Format::ALL.iter().copied().filter(|f| f.can_write()).map(|f| f.ext()).collect();
+    let writable_labels: Vec<&str> = formats::Format::ALL.iter().copied().filter(|f| f.can_write()).map(|f| f.label()).collect();
     vec![
         tool("ajuda", "Guia de uso e boas práticas de bordado para criar matrizes que bordam bem. Leia antes de começar um desenho.", schema(json!({}), &[])),
         tool(
@@ -2195,7 +2250,7 @@ pub fn tools() -> Vec<Value> {
         ),
         tool(
             "abrir",
-            "Abre um arquivo: .pes, .pec, .dst, .exp, .jef (bordado pronto), .svg (vetores viram objetos), .png/.jpg (a imagem é convertida em regiões de cor) ou .bordado (projeto).",
+            &format!("Abre um arquivo: bordado pronto ({}), vetor (.svg, .wmf, .emf), imagem (.png, .jpg, .bmp, .gif, .tiff, .webp — convertida em regiões de cor) ou projeto (.bordado).", all_emb.join(", ")),
             schema(
                 json!({
                     "caminho": {"type": "string"},
@@ -2399,11 +2454,11 @@ pub fn tools() -> Vec<Value> {
         tool("salvar_projeto", "Grava o projeto (.bordado) para continuar editando no OpenStitch.", save(".bordado")),
         tool(
             "exportar_bordado",
-            "Grava o bordado para a máquina em PES, PEC, DST, EXP ou JEF (formato por 'formato' ou pela extensão de 'caminho'; padrão PES). Nunca substitui um arquivo existente sem sobrescrever=true.",
+            &format!("Grava o bordado para a máquina em {} (formato por 'formato' ou pela extensão de 'caminho'; padrão PES). Nunca substitui um arquivo existente sem sobrescrever=true.", writable_labels.join(", ")),
             schema(
                 json!({
                     "caminho": {"type": "string", "description": "Arquivo de bordado a gravar (caminho absoluto, ~/... ou relativo à pasta atual)."},
-                    "formato": {"type": "string", "enum": ["pes", "pec", "dst", "exp", "jef"], "description": "Formato de saída (quando omitido, vem da extensão de 'caminho' ou PES)."},
+                    "formato": {"type": "string", "enum": &writable_exts, "description": "Formato de saída (quando omitido, vem da extensão de 'caminho' ou PES)."},
                     "sobrescrever": {"type": "boolean", "description": "Substituir se já existir (padrão false)."},
                     "marcar_cortes": {"type": "boolean", "description": "DST: marca os cortes de linha com saltos seguidos (padrão true)."},
                     "saltos_corte": {"type": "integer", "minimum": 1, "maximum": 10, "description": "DST: quantos saltos seguidos marcam um corte (1-10, padrão 3)."}
@@ -2412,13 +2467,26 @@ pub fn tools() -> Vec<Value> {
             ),
         ),
         tool("exportar_pes", "Grava o bordado em PES para a máquina de bordar. Nunca substitui um arquivo existente sem sobrescrever=true.", save(".pes")),
+        tool(
+            "converter_pasta",
+            &format!("Converte todos os arquivos de bordado de uma pasta (sem subpastas) para {} na subpasta convertidos-<ext>, sem substituir arquivos existentes.", writable_labels.join(", ")),
+            schema(
+                json!({
+                    "pasta": {"type": "string", "description": "Pasta onde estão os arquivos de bordado (caminho absoluto, ~/... ou relativo à pasta atual)."},
+                    "formato": {"type": "string", "enum": &writable_exts, "description": "Formato de saída."},
+                    "marcar_cortes": {"type": "boolean", "description": "DST: marca os cortes de linha com saltos seguidos (padrão true)."},
+                    "saltos_corte": {"type": "integer", "minimum": 1, "maximum": 10, "description": "DST: quantos saltos seguidos contam como corte de linha (1-10, padrão 3)."}
+                }),
+                &["pasta", "formato"],
+            ),
+        ),
     ]
 }
 
 const LIVE_ON: &str = "Conectado à janela aberta do OpenStitch: cada mudança aparece na tela da pessoa e pode ser desfeita com Ctrl+Z.";
 const LIVE_OFF: &str = "A janela do OpenStitch não está aberta, ou não permite o agente (Arquivo → Permitir agente de IA): trabalhando num desenho separado, sem janela. Grave com exportar_bordado, exportar_pes ou salvar_projeto.";
 
-const INSTRUCTIONS: &str = "OpenStitch cria matrizes de bordado. Comece com 'ajuda' (boas práticas) e 'conexao' (se a janela do app está aberta, o trabalho aparece ao vivo nela e o desenho dela é o que você edita; então não chame novo_desenho sem a pessoa pedir, para não apagar o que ela fez). Sem janela, comece com 'novo_desenho'. Desenhe com adicionar_svg (o mais expressivo), adicionar_forma e adicionar_texto; ajuste com definir_costura e definir_cor; confira com previa e estatisticas; grave com exportar_bordado (PES, PEC, DST, EXP ou JEF) ou exportar_pes. Medidas em mm, (0,0) no centro do bastidor, y para baixo.";
+const INSTRUCTIONS: &str = "OpenStitch cria matrizes de bordado. Comece com 'ajuda' (boas práticas) e 'conexao' (se a janela do app está aberta, o trabalho aparece ao vivo nela e o desenho dela é o que você edita; então não chame novo_desenho sem a pessoa pedir, para não apagar o que ela fez). Sem janela, comece com 'novo_desenho'. Desenhe com adicionar_svg (o mais expressivo), adicionar_forma e adicionar_texto; ajuste com definir_costura e definir_cor; confira com previa e estatisticas; grave com exportar_bordado (PES, PEC, DST, EXP, JEF, HUS, SHV, PCS, SEW ou XXX) ou exportar_pes, ou converta uma pasta com converter_pasta. Medidas em mm, (0,0) no centro do bastidor, y para baixo.";
 
 const GUIDE: &str = "\
 GUIA DO OPENSTITCH PARA AGENTES
@@ -2448,7 +2516,7 @@ Boas práticas de bordado
 - Confira sempre com previa (veja se há buracos, peças fora do lugar, cores erradas; use cortes/saltos para checar os cortes de linha e imagem_fundo para comparar com uma referência) e com estatisticas (cabe no bastidor? quantos pontos? Até ~30-40 mil pontos é um bordado médio).
 
 Arquivos
-- exportar_bordado grava para a máquina em PES, PEC, DST, EXP ou JEF (exportar_pes continua valendo para PES); abrir também lê esses formatos (em DST/EXP, que não guardam cores, use cores_blocos ou definir_cor). salvar_projeto grava o projeto editável (.bordado) que abre no OpenStitch.
+- exportar_bordado grava para a máquina em PES, PEC, DST, EXP, JEF, HUS, SHV, PCS, SEW ou XXX (VIP e PHC só abrem) (exportar_pes continua valendo para PES); abrir também lê esses formatos, mais PHC (somente leitura), SVG, WMF, EMF e imagens (PNG, JPG, BMP, GIF, TIFF, WEBP). Em DST/EXP, que não guardam cores, use cores_blocos ou definir_cor. converter_pasta converte todos os bordados de uma pasta de uma vez, sem sobrescrever. salvar_projeto grava o projeto editável (.bordado) que abre no OpenStitch.
 - Nenhum arquivo existente é substituído sem \"sobrescrever\": true.";
 
 #[cfg(test)]
@@ -2951,5 +3019,118 @@ mod tests {
         let with_uncut = Run { color: 5, segs: vec![vec![p(0.0, 0.0), p(5.0, 0.0)], vec![p(15.0, 0.0), p(20.0, 0.0)]], uncut: vec![1], tied: false };
         let back: Run = serde_json::from_str(&serde_json::to_string(&with_uncut).unwrap()).unwrap();
         assert_eq!(back.uncut, vec![1]);
+    }
+
+    fn tiny_wmf() -> Vec<u8> {
+        let mut recs = Vec::new();
+        let mut rec = |func: u16, words: &[u16]| {
+            let size_words = (3 + words.len()) as u32;
+            recs.extend_from_slice(&size_words.to_le_bytes());
+            recs.extend_from_slice(&func.to_le_bytes());
+            for &w in words {
+                recs.extend_from_slice(&w.to_le_bytes());
+            }
+        };
+        rec(0x020B, &[0, 0]);
+        rec(0x020C, &[1000, 1000]);
+        rec(0x02FC, &[0, 0x00FF, 0x0000, 0]);
+        rec(0x012D, &[0]);
+        rec(0x041B, &[800, 800, 200, 200]);
+        rec(0x0000, &[]);
+
+        let total_words = (9 + recs.len() / 2) as u32;
+        let mut body = Vec::with_capacity(18 + recs.len());
+        body.extend_from_slice(&1u16.to_le_bytes());
+        body.extend_from_slice(&9u16.to_le_bytes());
+        body.extend_from_slice(&0x0300u16.to_le_bytes());
+        body.extend_from_slice(&total_words.to_le_bytes());
+        body.extend_from_slice(&1u16.to_le_bytes());
+        body.extend_from_slice(&7u32.to_le_bytes());
+        body.extend_from_slice(&0u16.to_le_bytes());
+        body.extend_from_slice(&recs);
+
+        let mut out = Vec::with_capacity(22 + body.len());
+        out.extend_from_slice(&0x9AC6CDD7u32.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0i16.to_le_bytes());
+        out.extend_from_slice(&0i16.to_le_bytes());
+        out.extend_from_slice(&1000i16.to_le_bytes());
+        out.extend_from_slice(&1000i16.to_le_bytes());
+        out.extend_from_slice(&1440u16.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        let mut chk = 0u16;
+        for chunk in out.chunks_exact(2) {
+            chk ^= u16::from_le_bytes([chunk[0], chunk[1]]);
+        }
+        out.extend_from_slice(&chk.to_le_bytes());
+        out.extend_from_slice(&body);
+        out
+    }
+
+    #[test]
+    fn more_formats_batch_wmf_and_bmp() {
+        let mut srv = Server::default();
+        let list = tools();
+        assert!(list.iter().any(|t| t["name"] == "converter_pasta"));
+        let exp_tool = list.iter().find(|t| t["name"] == "exportar_bordado").unwrap();
+        let enum_vals: Vec<&str> = exp_tool["inputSchema"]["properties"]["formato"]["enum"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        for f in formats::Format::ALL {
+            assert_eq!(enum_vals.contains(&f.ext()), f.can_write(), "format {}", f.ext());
+        }
+
+        ok(&mut srv, 1, "adicionar_forma", json!({"tipo": "retangulo", "largura": 12, "altura": 12, "x": -12, "cor": 5}));
+        ok(&mut srv, 2, "adicionar_forma", json!({"tipo": "retangulo", "largura": 12, "altura": 12, "x": 12, "cor": 2}));
+
+        // export and reopen a new format (HUS)
+        let f_hus = tmp("novo_fmt.hus");
+        let _ = std::fs::remove_file(&f_hus);
+        let msg = ok(&mut srv, 3, "exportar_bordado", json!({"caminho": f_hus.to_string_lossy(), "formato": "hus"}));
+        assert!(msg.contains("HUS") && f_hus.exists(), "{msg}");
+        let mut other = Server::default();
+        let msg = ok(&mut other, 4, "abrir", json!({"caminho": f_hus.to_string_lossy()}));
+        assert!(msg.contains("aberto"), "{msg}");
+        assert_eq!(other.items.len(), 2);
+
+        // PHC is read-only and refused by exportar_bordado
+        assert!(srv.call("exportar_bordado", &json!({"caminho": tmp("ro.phc").to_string_lossy()})).is_err());
+        assert!(srv.call("exportar_bordado", &json!({"caminho": tmp("ro_fmt").to_string_lossy(), "formato": "phc"})).is_err());
+
+        // converter_pasta on a temp folder with two PES files
+        let bdir = std::env::temp_dir().join(format!("openstitch-mcp-batch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&bdir);
+        std::fs::create_dir_all(&bdir).unwrap();
+        ok(&mut srv, 5, "exportar_pes", json!({"caminho": bdir.join("um.pes").to_string_lossy()}));
+        ok(&mut srv, 6, "exportar_pes", json!({"caminho": bdir.join("dois.pes").to_string_lossy()}));
+        let msg = ok(&mut srv, 7, "converter_pasta", json!({"pasta": bdir.to_string_lossy(), "formato": "dst"}));
+        assert!(msg.contains("2") && msg.contains("DST"), "{msg}");
+        assert!(bdir.join("convertidos-dst").join("um.dst").exists());
+        assert!(bdir.join("convertidos-dst").join("dois.dst").exists());
+        assert!(srv.call("converter_pasta", &json!({"pasta": bdir.to_string_lossy(), "formato": "phc"})).is_err());
+        let _ = std::fs::remove_dir_all(&bdir);
+
+        // abrir a tiny WMF built in the test
+        let f_wmf = tmp("quadro.wmf");
+        std::fs::write(&f_wmf, tiny_wmf()).unwrap();
+        let mut wmf_srv = Server::default();
+        let msg = ok(&mut wmf_srv, 8, "abrir", json!({"caminho": f_wmf.to_string_lossy()}));
+        assert!(msg.contains("aberto") && !wmf_srv.items.is_empty(), "{msg}");
+
+        // abrir a BMP made with the image crate
+        let f_bmp = tmp("quadro.bmp");
+        let mut bmp = image::RgbImage::from_pixel(24, 24, image::Rgb([255, 255, 255]));
+        for y in 6..18 {
+            for x in 6..18 {
+                bmp.put_pixel(x, y, image::Rgb([220, 30, 30]));
+            }
+        }
+        bmp.save(&f_bmp).unwrap();
+        let mut bmp_srv = Server::default();
+        let msg = ok(&mut bmp_srv, 9, "abrir", json!({"caminho": f_bmp.to_string_lossy()}));
+        assert!(msg.contains("aberto") && !bmp_srv.items.is_empty(), "{msg}");
     }
 }

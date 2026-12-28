@@ -1,5 +1,6 @@
 //! A small built-in file chooser (no system dialog libraries needed).
 
+use crate::formats::Format;
 use eframe::egui;
 use std::path::{Path, PathBuf};
 
@@ -9,44 +10,42 @@ pub enum Purpose {
     OpenProject,
     SaveProject,
     ExportPes,
-    ExportPec,
-    ExportDst,
-    ExportExp,
-    ExportJef,
+    Export(Format),
     TemplateImage,
+    PickFolder,
 }
 
 impl Purpose {
-    pub fn title(self) -> &'static str {
+    pub fn title(self) -> String {
         match self {
-            Purpose::Import => "Importar (bordado, SVG, imagem ou projeto)",
-            Purpose::OpenProject => "Abrir projeto",
-            Purpose::SaveProject => "Salvar projeto",
-            Purpose::ExportPes => "Exportar bordado PES",
-            Purpose::ExportPec => "Exportar bordado PEC",
-            Purpose::ExportDst => "Exportar bordado DST",
-            Purpose::ExportExp => "Exportar bordado EXP",
-            Purpose::ExportJef => "Exportar bordado JEF",
-            Purpose::TemplateImage => "Abrir imagem de fundo (modelo)",
+            Purpose::Import => "Importar (bordado, vetor, imagem ou projeto)".into(),
+            Purpose::OpenProject => "Abrir projeto".into(),
+            Purpose::SaveProject => "Salvar projeto".into(),
+            Purpose::ExportPes => format!("Exportar bordado {}", Format::Pes.label()),
+            Purpose::Export(f) => format!("Exportar bordado {}", f.label()),
+            Purpose::TemplateImage => "Abrir imagem de fundo (modelo)".into(),
+            Purpose::PickFolder => "Escolher pasta".into(),
         }
     }
-    pub fn exts(self) -> &'static [&'static str] {
+    pub fn exts(self) -> Vec<&'static str> {
         match self {
-            Purpose::Import => &["pes", "pec", "dst", "exp", "jef", "svg", "png", "jpg", "jpeg", "bordado"],
-            Purpose::OpenProject | Purpose::SaveProject => &["bordado"],
-            Purpose::ExportPes => &["pes"],
-            Purpose::ExportPec => &["pec"],
-            Purpose::ExportDst => &["dst"],
-            Purpose::ExportExp => &["exp"],
-            Purpose::ExportJef => &["jef"],
-            Purpose::TemplateImage => &["png", "jpg", "jpeg"],
+            Purpose::Import => {
+                let mut v: Vec<&'static str> = Format::ALL.iter().map(|f| f.ext()).collect();
+                v.extend(["svg", "wmf", "emf", "png", "jpg", "jpeg", "bmp", "gif", "tif", "tiff", "webp", "bordado"]);
+                v
+            }
+            Purpose::OpenProject | Purpose::SaveProject => vec!["bordado"],
+            Purpose::ExportPes => vec![Format::Pes.ext()],
+            Purpose::Export(f) => vec![f.ext()],
+            Purpose::TemplateImage => vec!["png", "jpg", "jpeg", "bmp", "gif", "tif", "tiff", "webp"],
+            Purpose::PickFolder => Vec::new(),
         }
     }
     pub fn saving(self) -> bool {
-        matches!(
-            self,
-            Purpose::SaveProject | Purpose::ExportPes | Purpose::ExportPec | Purpose::ExportDst | Purpose::ExportExp | Purpose::ExportJef
-        )
+        matches!(self, Purpose::SaveProject | Purpose::ExportPes | Purpose::Export(_))
+    }
+    pub fn picking_folder(self) -> bool {
+        self == Purpose::PickFolder
     }
 }
 
@@ -81,7 +80,15 @@ impl FileDialog {
         self.open = true;
         self.selected = None;
         self.error = None;
-        if purpose.saving() {
+        if purpose.picking_folder() {
+            if !default_name.is_empty() {
+                let p = PathBuf::from(default_name);
+                if p.is_dir() {
+                    self.dir = p;
+                }
+            }
+            self.name.clear();
+        } else if purpose.saving() {
             let ext = purpose.exts()[0];
             self.name = format!("{}.{}", default_name, ext);
         } else {
@@ -94,6 +101,7 @@ impl FileDialog {
         self.dir_text = self.dir.display().to_string();
         self.entries.clear();
         let exts = self.purpose.exts();
+        let folders_only = self.purpose.picking_folder();
         if let Ok(rd) = std::fs::read_dir(&self.dir) {
             for e in rd.flatten() {
                 let name = e.file_name().to_string_lossy().to_string();
@@ -102,7 +110,8 @@ impl FileDialog {
                 }
                 let is_dir = e.path().is_dir();
                 let ok = is_dir
-                    || Path::new(&name).extension().map_or(false, |x| exts.contains(&x.to_string_lossy().to_lowercase().as_str()));
+                    || (!folders_only
+                        && Path::new(&name).extension().map_or(false, |x| exts.contains(&x.to_string_lossy().to_lowercase().as_str())));
                 if ok {
                     self.entries.push((name, is_dir));
                 }
@@ -141,7 +150,12 @@ impl FileDialog {
                         go = Some(PathBuf::from(self.dir_text.clone()));
                     }
                 });
-                ui.label(format!("Tipos: {}", self.purpose.exts().iter().map(|e| format!(".{e}")).collect::<Vec<_>>().join("  ")));
+                if self.purpose.picking_folder() {
+                    ui.label("Mostrando apenas pastas. Entre na pasta desejada e clique em OK.");
+                } else {
+                    let tipos = self.purpose.exts().iter().map(|e| format!(".{e}")).collect::<Vec<_>>().join("  ");
+                    ui.add(egui::Label::new(format!("Tipos: {tipos}")).wrap());
+                }
                 ui.separator();
                 let h = (ui.available_height() - 70.0).max(120.0);
                 egui::ScrollArea::vertical().max_height(h).auto_shrink([false, false]).show(ui, |ui| {
@@ -163,22 +177,33 @@ impl FileDialog {
                     }
                 });
                 ui.separator();
-                ui.horizontal(|ui| {
-                    ui.label("Nome:");
-                    ui.add(egui::TextEdit::singleline(&mut self.name).desired_width(300.0));
-                    let label = if self.purpose.saving() { "Salvar" } else { "Abrir" };
-                    if ui.button(label).clicked() && !self.name.trim().is_empty() {
-                        let mut name = self.name.trim().to_string();
-                        if self.purpose.saving() {
-                            let ext = self.purpose.exts()[0];
-                            if !name.to_lowercase().ends_with(&format!(".{ext}")) {
-                                name = format!("{name}.{ext}");
-                            }
+                if self.purpose.picking_folder() {
+                    ui.horizontal(|ui| {
+                        if ui.button("OK").on_hover_text("Usar a pasta aberta agora").clicked() {
+                            let typed = PathBuf::from(self.dir_text.trim());
+                            let chosen = if typed.is_dir() { typed } else { self.dir.clone() };
+                            result = Some(chosen);
                         }
-                        let p = if Path::new(&name).is_absolute() { PathBuf::from(name) } else { self.dir.join(name) };
-                        result = Some(p);
-                    }
-                });
+                        ui.add(egui::Label::new(self.dir.display().to_string()).wrap());
+                    });
+                } else {
+                    ui.horizontal(|ui| {
+                        ui.label("Nome:");
+                        ui.add(egui::TextEdit::singleline(&mut self.name).desired_width(300.0));
+                        let label = if self.purpose.saving() { "Salvar" } else { "Abrir" };
+                        if ui.button(label).clicked() && !self.name.trim().is_empty() {
+                            let mut name = self.name.trim().to_string();
+                            if self.purpose.saving() {
+                                let ext = self.purpose.exts()[0];
+                                if !name.to_lowercase().ends_with(&format!(".{ext}")) {
+                                    name = format!("{name}.{ext}");
+                                }
+                            }
+                            let p = if Path::new(&name).is_absolute() { PathBuf::from(name) } else { self.dir.join(name) };
+                            result = Some(p);
+                        }
+                    });
+                }
                 if let Some(e) = &self.error {
                     ui.colored_label(egui::Color32::RED, e);
                 }

@@ -531,17 +531,21 @@ pub fn build_runs(items: &[Item], cache: &mut Cache, trims: &Trims) -> Vec<Run> 
                 uncut.push(k);
             }
         }
-        let segs = joined.into_iter().map(|s| finish_seg(&s.pts, !s.tied.0, !s.tied.1)).collect();
+        let segs = joined.into_iter().map(|s| finish_seg(&s.pts, s.tied)).collect();
         runs.push(Run { color, segs, uncut, tied: true });
     }
     runs
 }
 
-fn finish_seg(s: &[P], lock_start: bool, lock_end: bool) -> Vec<P> {
+/// Clean a piece of thread, add lock stitches and split long stitches. An end
+/// that is `tied` (read from an embroidery file) is left as the file had it,
+/// and a piece tied at both ends keeps every point, however close.
+fn finish_seg(s: &[P], tied: (bool, bool)) -> Vec<P> {
+    let (lock_start, lock_end) = (!tied.0, !tied.1);
     // drop near-duplicate points
     let mut pts: Vec<P> = Vec::with_capacity(s.len() + 6);
     for (i, q) in s.iter().enumerate() {
-        if pts.last().map_or(true, |l: &P| l.dist(*q) >= MIN_STITCH) {
+        if (tied.0 && tied.1) || pts.last().map_or(true, |l: &P| l.dist(*q) >= MIN_STITCH) {
             pts.push(*q);
         } else if i == 1 && !lock_start {
             // an imported piece may sew its first stitch right where the jump ended
@@ -744,6 +748,11 @@ mod tests {
         let items = vec![Item::stitches("imp", vec![Run { tied: true, ..Run::new(5, vec![first_in_place.clone()]) }])];
         let runs = build_runs(&items, &mut Cache::default(), &Trims::default());
         assert_eq!(runs[0].segs, vec![first_in_place]);
+        // stitches 0.1 mm apart (or closer) from a file are kept too
+        let close = vec![p(0.0, 0.0), p(0.0, 0.1), p(0.0, 0.15), p(3.0, 0.15)];
+        let items = vec![Item::stitches("imp", vec![Run { tied: true, ..Run::new(5, vec![close.clone()]) }])];
+        let runs = build_runs(&items, &mut Cache::default(), &Trims::default());
+        assert_eq!(runs[0].segs, vec![close]);
         // a shape turned into stitches in the program still gets its lock stitches
         let items = vec![seg_item("conv", 5, vec![vec![p(0.0, 0.0), p(3.0, 0.0)]])];
         let runs = build_runs(&items, &mut Cache::default(), &Trims::default());

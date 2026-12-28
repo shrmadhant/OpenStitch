@@ -8,7 +8,7 @@ use crate::stitch::{self, Cache, Cmd};
 use crate::prims::{self, ArcKind, Param, Prim};
 use crate::measure::{self, Units};
 use crate::formats::{self, DstOpts, Format, Loaded};
-use crate::{autosave, ops, render, shapelib, svgimp, text, threads, trace};
+use crate::{autosave, batch, clip, ops, render, scan, shapelib, svgimp, text, threads, trace, vector};
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -914,9 +914,9 @@ mod tests {
         assert!(blocks >= 2);
 
         for (purpose, fmt, file) in [
-            (Purpose::ExportDst, Format::Dst, "teste.dst"),
-            (Purpose::ExportExp, Format::Exp, "teste.exp"),
-            (Purpose::ExportJef, Format::Jef, "teste.jef"),
+            (Purpose::Export(Format::Dst), Format::Dst, "teste.dst"),
+            (Purpose::Export(Format::Exp), Format::Exp, "teste.exp"),
+            (Purpose::Export(Format::Jef), Format::Jef, "teste.jef"),
         ] {
             let path = dir.join(file);
             m.app.save_to(purpose, path.clone());
@@ -945,6 +945,125 @@ mod tests {
             load_dst(&serde_json::json!({"dst": {"marcar_cortes": false, "saltos_corte": 99}})),
             DstOpts { marcar_cortes: false, saltos_corte: formats::CUT_JUMPS_RANGE.1 }
         );
+    }
+
+    #[test]
+    fn export_submenu_lists_writable_formats_except_pes() {
+        let mut m = Mouse::new();
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1360.0, 860.0))),
+            time: Some(1.0),
+            ..Default::default()
+        };
+        let app = &mut m.app;
+        m.ctx
+            .run_ui(raw, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    app.export_other_menu(ui);
+                });
+            })
+            .textures_delta
+            .clear();
+        let expected: Vec<Format> = Format::ALL.iter().copied().filter(|&f| f != Format::Pes && f.can_write()).collect();
+        assert_eq!(m.app.export_menu_formats, expected);
+        assert!(!m.app.export_menu_formats.contains(&Format::Pes));
+        assert!(!m.app.export_menu_formats.contains(&Format::Phc));
+    }
+
+    #[test]
+    fn open_new_format_with_colors_adds_blocks_directly() {
+        let dir = std::env::temp_dir().join(format!("openstitch-app-hus-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut m = Mouse::new();
+        m.app.rebuild();
+        let blocks = m.app.runs.len();
+        assert!(blocks >= 2);
+        let hus_path = dir.join("amostra.hus");
+        let bytes = formats::write(Format::Hus, &m.app.runs, "amostra", &m.app.dst).unwrap();
+        std::fs::write(&hus_path, bytes).unwrap();
+
+        let before = m.app.items.len();
+        m.app.open_path(hus_path);
+        m.step(vec![]);
+        assert!(m.app.colors_dlg.is_none());
+        assert_eq!(m.app.items.len(), before + blocks);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn batch_window_converts_folder_and_shows_summary() {
+        let dir = std::env::temp_dir().join(format!("openstitch-app-batch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut m = Mouse::new();
+        m.app.rebuild();
+        let pes_bytes = formats::write(Format::Pes, &m.app.runs, "amostra", &m.app.dst).unwrap();
+        std::fs::write(dir.join("um.pes"), &pes_bytes).unwrap();
+        std::fs::write(dir.join("dois.pes"), &pes_bytes).unwrap();
+
+        m.app.batch.open = true;
+        m.app.batch.folder = dir.display().to_string();
+        m.app.batch.format = Format::Dst;
+        m.app.batch.cached_folder = None;
+        m.step(vec![]);
+        m.step(vec![]);
+
+        assert_eq!(m.app.batch.cached_count, 2);
+        let btn = m.app.batch_convert_rect.expect("Converter button rect");
+        m.click(btn.center());
+
+        let rep = m.app.batch.report.as_ref().expect("batch report");
+        assert_eq!(rep.done(), 2);
+        assert_eq!(rep.failed(), 0);
+        assert_eq!(m.app.status, rep.summary());
+        assert!(dir.join("convertidos-dst").join("um.dst").exists());
+        assert!(dir.join("convertidos-dst").join("dois.dst").exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scanner_action_without_tool_sets_status() {
+        let mut m = Mouse::new();
+        m.app.scan_override = Some(None);
+        m.app.start_scan();
+        assert_eq!(
+            m.app.status,
+            "Nenhum programa de scanner encontrado. Instale o scanimage (SANE) ou um programa de digitalização."
+        );
+        assert!(m.app.scan_rx.is_none());
+    }
+
+    #[test]
+    fn paste_image_opens_trace_dialog() {
+        let mut m = Mouse::new();
+        m.app.clip_override = Some(Some(image::RgbaImage::from_pixel(16, 16, image::Rgba([200, 30, 30, 255]))));
+        let mut modifiers = egui::Modifiers::NONE;
+        modifiers.ctrl = true;
+        modifiers.command = true;
+        m.step(vec![egui::Event::Key {
+            key: egui::Key::V,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }]);
+        let dlg = m.app.trace_dlg.as_ref().expect("trace dialog for pasted image");
+        assert_eq!(dlg.name, "Imagem colada");
+        assert_eq!(m.app.status, "Imagem colada da área de transferência");
+
+        // clipboard text holding OpenStitch objects pastes objects instead of image
+        m.app.trace_dlg = None;
+        let before = m.app.items.len();
+        let js = serde_json::to_string(&vec![m.app.items[0].clone()]).unwrap();
+        m.app.clip_override = Some(Some(image::RgbaImage::from_pixel(16, 16, image::Rgba([20, 200, 30, 255]))));
+        m.step(vec![egui::Event::Paste(format!("{CLIP_TAG}{js}"))]);
+        assert!(m.app.trace_dlg.is_none());
+        assert_eq!(m.app.items.len(), before + 1);
     }
 }
 
@@ -1162,6 +1281,35 @@ impl ColorsDlg {
     }
 }
 
+struct BatchDlg {
+    open: bool,
+    folder: String,
+    format: Format,
+    cached_folder: Option<String>,
+    cached_count: usize,
+    report: Option<batch::BatchReport>,
+    error: Option<String>,
+}
+
+impl Default for BatchDlg {
+    fn default() -> Self {
+        let folder = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/"))
+            .display()
+            .to_string();
+        BatchDlg {
+            open: false,
+            folder,
+            format: Format::Dst,
+            cached_folder: None,
+            cached_count: 0,
+            report: None,
+            error: None,
+        }
+    }
+}
+
 struct Shot {
     path: PathBuf,
     frame: u32,
@@ -1213,6 +1361,8 @@ pub struct App {
     files: FileDialog,
     trace_dlg: Option<TraceDlg>,
     colors_dlg: Option<ColorsDlg>,
+    batch: BatchDlg,
+    scan_rx: Option<std::sync::mpsc::Receiver<Result<PathBuf, String>>>,
     template: Option<Template>,
     fonts: Vec<PathBuf>,
     font_idx: usize,
@@ -1372,6 +1522,14 @@ pub struct App {
     colors_open_rect: Option<Rect>,
     #[cfg(test)]
     colors_cancel_rect: Option<Rect>,
+    #[cfg(test)]
+    batch_convert_rect: Option<Rect>,
+    #[cfg(test)]
+    export_menu_formats: Vec<Format>,
+    #[cfg(test)]
+    scan_override: Option<Option<scan::ScanTool>>,
+    #[cfg(test)]
+    clip_override: Option<Option<image::RgbaImage>>,
 }
 
 /// The AI prompt panel: which agent, its command templates and the request.
@@ -1717,6 +1875,8 @@ impl App {
             files: FileDialog::new(),
             trace_dlg: None,
             colors_dlg: None,
+            batch: BatchDlg::default(),
+            scan_rx: None,
             template: None,
             fonts,
             font_idx,
@@ -1815,6 +1975,14 @@ impl App {
             colors_open_rect: None,
             #[cfg(test)]
             colors_cancel_rect: None,
+            #[cfg(test)]
+            batch_convert_rect: None,
+            #[cfg(test)]
+            export_menu_formats: Vec::new(),
+            #[cfg(test)]
+            scan_override: None,
+            #[cfg(test)]
+            clip_override: None,
         };
         app.calib_measured = calib_bar_mm(app.units);
         if agent_on {
@@ -1903,6 +2071,13 @@ impl App {
                         });
                     }
                 }
+            }
+            if v.contains("lote") {
+                app.batch.open = true;
+                if let Ok(cwd) = std::env::current_dir() {
+                    app.batch.folder = cwd.display().to_string();
+                }
+                app.batch.cached_folder = None;
             }
             app.ai.check_programs();
         }
@@ -2260,18 +2435,48 @@ impl App {
         self.paste_count = 0;
     }
 
+    fn clipboard_image(&mut self) -> Option<image::RgbaImage> {
+        #[cfg(test)]
+        if let Some(ov) = self.clip_override.take() {
+            return ov;
+        }
+        clip::image()
+    }
+
+    fn paste_clipboard_image(&mut self) -> bool {
+        if let Some(img) = self.clipboard_image() {
+            self.open_image(img, "Imagem colada".into());
+            self.status = "Imagem colada da área de transferência".into();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn paste_action(&mut self, at: Option<P>) {
+        if !self.paste_clipboard_image() {
+            self.paste(at);
+        }
+    }
+
     /// Paste from the computer's clipboard text when it holds objects copied
-    /// here; otherwise from the editor's own clipboard.
+    /// here; otherwise try a clipboard image, or fall back to the editor's own clipboard.
     fn paste_text(&mut self, text: &str) {
         if let Some(js) = text.strip_prefix(CLIP_TAG) {
             if let Ok(items) = serde_json::from_str::<Vec<Item>>(js) {
-                if !items.is_empty() && !self.clipboard_matches(&items) {
-                    self.clipboard = items;
-                    self.paste_count = 0;
+                if !items.is_empty() {
+                    if !self.clipboard_matches(&items) {
+                        self.clipboard = items;
+                        self.paste_count = 0;
+                    }
+                    self.paste(None);
+                    return;
                 }
             }
         }
-        self.paste(None);
+        if !self.paste_clipboard_image() {
+            self.paste(None);
+        }
     }
 
     fn clipboard_matches(&self, items: &[Item]) -> bool {
@@ -2301,7 +2506,7 @@ impl App {
     /// further down-right each time.
     fn paste(&mut self, at: Option<P>) {
         if self.clipboard.is_empty() {
-            self.status = "Nada para colar: copie um objeto antes (Ctrl+C)".into();
+            self.status = "Nada para colar: copie um objeto ou uma imagem antes (Ctrl+C)".into();
             return;
         }
         self.paste_count += 1;
@@ -2903,6 +3108,87 @@ impl App {
         }
     }
 
+    fn open_image(&mut self, rgba: image::RgbaImage, name: String) {
+        let tex = self.make_texture(&rgba, "trace");
+        let aspect = rgba.height() as f64 / rgba.width().max(1) as f64;
+        let mut opts = trace::TraceOpts::default();
+        opts.width_mm = (self.hoop.w * 0.8).min(self.hoop.h * 0.8 / aspect.max(0.01)).round();
+        self.trace_dlg = Some(TraceDlg { img: rgba, tex, opts, name });
+    }
+
+    fn find_scan_tool(&mut self) -> Option<scan::ScanTool> {
+        #[cfg(test)]
+        if let Some(ov) = self.scan_override.take() {
+            return ov;
+        }
+        scan::find_tool()
+    }
+
+    fn start_scan(&mut self) {
+        if self.scan_rx.is_some() {
+            self.status = "Lendo do scanner…".into();
+            return;
+        }
+        match self.find_scan_tool() {
+            None => {
+                self.status = "Nenhum programa de scanner encontrado. Instale o scanimage (SANE) ou um programa de digitalização.".into();
+            }
+            Some(scan::ScanTool::Cli(path)) => {
+                let ms = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+                let out = std::env::temp_dir().join(format!("openstitch-scan-{}-{ms}.png", std::process::id()));
+                let (tx, rx) = std::sync::mpsc::channel();
+                let wake = self.ctx.clone();
+                self.scan_rx = Some(rx);
+                self.status = "Lendo do scanner…".into();
+                std::thread::spawn(move || {
+                    let res = scan::scan_to_png(&path, &out, 150).map(|()| out);
+                    let _ = tx.send(res);
+                    wake.request_repaint();
+                });
+            }
+            Some(scan::ScanTool::Gui(path, name)) => match scan::open_gui(&path) {
+                Ok(()) => {
+                    self.status = format!("Abrimos o {name}. Salve a imagem digitalizada e use Importar para trazê-la.");
+                }
+                Err(e) => {
+                    self.status = e;
+                }
+            },
+        }
+    }
+
+    fn scan_poll(&mut self, ctx: &egui::Context) {
+        let Some(rx) = &self.scan_rx else { return };
+        match rx.try_recv() {
+            Ok(res) => {
+                self.scan_rx = None;
+                match res {
+                    Ok(path) => {
+                        let loaded = std::fs::read(&path)
+                            .map_err(|e| format!("Não foi possível ler a imagem do scanner: {e}"))
+                            .and_then(|d| image::load_from_memory(&d).map_err(|e| format!("Erro na imagem do scanner: {e}")));
+                        let _ = std::fs::remove_file(&path);
+                        match loaded {
+                            Ok(img) => {
+                                self.open_image(img.to_rgba8(), "Imagem do scanner".into());
+                                self.status = "Imagem lida do scanner".into();
+                            }
+                            Err(e) => self.status = e,
+                        }
+                    }
+                    Err(e) => self.status = e,
+                }
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(Duration::from_millis(200));
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.scan_rx = None;
+                self.status = "Leitura do scanner interrompida".into();
+            }
+        }
+    }
+
     fn open_path(&mut self, path: PathBuf) {
         let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
         let name = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "importado".into());
@@ -2942,14 +3228,20 @@ impl App {
                 }
                 Err(e) => self.status = format!("Erro no SVG: {e}"),
             },
-            "png" | "jpg" | "jpeg" => match image::load_from_memory(&data) {
+            "wmf" | "emf" => {
+                let res = if ext == "wmf" { vector::wmf_to_svg(&data) } else { vector::emf_to_svg(&data) };
+                match res.and_then(|svg| svgimp::import(svg.as_bytes())) {
+                    Ok(items) => {
+                        self.status = format!("{} importado: {} formas", ext.to_uppercase(), items.len());
+                        self.add_items(items, true);
+                        self.add_recent(&path);
+                    }
+                    Err(e) => self.status = format!("Erro no {}: {e}", ext.to_uppercase()),
+                }
+            }
+            "png" | "jpg" | "jpeg" | "bmp" | "gif" | "tif" | "tiff" | "webp" => match image::load_from_memory(&data) {
                 Ok(img) => {
-                    let rgba = img.to_rgba8();
-                    let tex = self.make_texture(&rgba, "trace");
-                    let aspect = rgba.height() as f64 / rgba.width().max(1) as f64;
-                    let mut opts = trace::TraceOpts::default();
-                    opts.width_mm = (self.hoop.w * 0.8).min(self.hoop.h * 0.8 / aspect.max(0.01)).round();
-                    self.trace_dlg = Some(TraceDlg { img: rgba, tex, opts, name });
+                    self.open_image(img.to_rgba8(), name);
                     self.add_recent(&path);
                 }
                 Err(e) => self.status = format!("Erro na imagem: {e}"),
@@ -3011,10 +3303,7 @@ impl App {
         self.rebuild();
         let fmt = match purpose {
             Purpose::ExportPes => Some(Format::Pes),
-            Purpose::ExportPec => Some(Format::Pec),
-            Purpose::ExportDst => Some(Format::Dst),
-            Purpose::ExportExp => Some(Format::Exp),
-            Purpose::ExportJef => Some(Format::Jef),
+            Purpose::Export(f) => Some(f),
             _ => None,
         };
         let res = match purpose {
@@ -4059,6 +4348,7 @@ impl eframe::App for App {
         self.draw_floating_and_overlays(&ctx);
 
         self.dialogs(&ctx);
+        self.batch_window(&ctx);
         self.arrange_window(&ctx);
         self.settings_window(&ctx);
         self.calib_window(&ctx);
@@ -4067,6 +4357,7 @@ impl eframe::App for App {
         self.welcome_window(&ctx);
         self.recovery_window(&ctx);
         self.ai_poll();
+        self.scan_poll(&ctx);
         self.autosave_step(&ctx);
         self.rebuild();
 
@@ -4863,7 +5154,7 @@ impl App {
                 self.copy();
                 self.delete_selected();
             }
-            Action::Paste => self.paste(None),
+            Action::Paste => self.paste_action(None),
             Action::Duplicate => self.duplicate(),
             Action::Group => self.group_selected(),
             Action::Ungroup => self.ungroup_selected(),
@@ -5054,7 +5345,7 @@ impl App {
         if cut {
             self.run_action(Action::Cut);
         }
-        let pasted = paste.is_some();
+        let mut pasted = paste.is_some();
         if let Some(t) = paste {
             self.paste_text(&t);
         }
@@ -5066,6 +5357,8 @@ impl App {
                 Escape => {
                     if self.colors_dlg.is_some() {
                         self.colors_dlg = None;
+                    } else if self.batch.open {
+                        self.batch.open = false;
                     } else if self.welcome_open {
                         self.welcome_open = false;
                     } else if self.recovery_open {
@@ -5126,8 +5419,11 @@ impl App {
                         if (act == Action::Copy && copy) || (act == Action::Cut && cut) || (act == Action::Paste && pasted) {
                             continue;
                         }
-                        if repeat && is_toggle_action(act) {
+                        if repeat && (is_toggle_action(act) || act == Action::Paste) {
                             continue;
+                        }
+                        if act == Action::Paste {
+                            pasted = true;
                         }
                         self.run_action(act);
                     }
@@ -5147,6 +5443,14 @@ impl App {
                     }
                     if ui.add(egui::Button::new("📂 Abrir / importar…").shortcut_text(self.shortcut_text(Action::Open))).clicked() {
                         self.run_action(Action::Open);
+                        ui.close();
+                    }
+                    if ui
+                        .add_enabled(self.scan_rx.is_none(), egui::Button::new("Ler do scanner…"))
+                        .on_hover_text("Digitaliza uma imagem do scanner para transformar em pontos de bordado")
+                        .clicked()
+                    {
+                        self.start_scan();
                         ui.close();
                     }
                     ui.menu_button("🕒 Abrir recente", |ui| {
@@ -5190,6 +5494,17 @@ impl App {
                     ui.menu_button("⮊ Exportar em outro formato", |ui| {
                         self.export_other_menu(ui);
                     });
+                    if ui
+                        .button("Converter pasta de bordados…")
+                        .on_hover_text("Converte todos os arquivos de bordado de uma pasta para outro formato")
+                        .clicked()
+                    {
+                        self.batch.open = true;
+                        self.batch.cached_folder = None;
+                        self.batch.report = None;
+                        self.batch.error = None;
+                        ui.close();
+                    }
                     ui.separator();
                     let mut allow = self.agent.is_some();
                     if ui
@@ -5298,7 +5613,7 @@ impl App {
                 if small(ui, "🗐 Copiar").on_hover_text(tip).clicked() {
                     self.run_action(Action::Copy);
                 }
-                let tip = self.tip_with_key("Colar", Action::Paste);
+                let tip = self.tip_with_key("Colar objetos ou imagem da área de transferência", Action::Paste);
                 if small(ui, "📋 Colar").on_hover_text(tip).clicked() {
                     self.run_action(Action::Paste);
                 }
@@ -5367,10 +5682,32 @@ impl App {
             });
         });
         group(ui, "Importar", |ui| {
-            let tip = self.tip_with_key("PES, PEC, DST, EXP, JEF, SVG, PNG, JPG", Action::Open);
-            if big(ui, "⮈", "Importar", false).on_hover_text(tip).clicked() {
+            let tip = self.tip_with_key("Bordados (PES, DST, JEF e outros), SVG, WMF, EMF, imagens e projetos (botão direito: scanner e conversão de pasta)", Action::Open);
+            let resp = big(ui, "⮈", "Importar", false).on_hover_text(tip);
+            if resp.clicked() {
                 self.run_action(Action::Open);
             }
+            resp.context_menu(|ui| {
+                if ui
+                    .add_enabled(self.scan_rx.is_none(), egui::Button::new("Ler do scanner…"))
+                    .on_hover_text("Digitaliza uma imagem do scanner para transformar em pontos de bordado")
+                    .clicked()
+                {
+                    self.start_scan();
+                    ui.close();
+                }
+                if ui
+                    .button("Converter pasta de bordados…")
+                    .on_hover_text("Converte todos os arquivos de bordado de uma pasta para outro formato")
+                    .clicked()
+                {
+                    self.batch.open = true;
+                    self.batch.cached_folder = None;
+                    self.batch.report = None;
+                    self.batch.error = None;
+                    ui.close();
+                }
+            });
             let on = self.left_tab == LeftTab::Shapes && self.panels.order.shown;
             if big(ui, "★", "Formas", on).on_hover_text("Biblioteca de formas prontas (estrelas, corações, setas, flores, animais…): clique ou arraste para a tela").clicked() {
                 if !self.panels.order.shown {
@@ -5458,15 +5795,14 @@ impl App {
     }
 
     fn export_other_menu(&mut self, ui: &mut egui::Ui) {
-        for (fmt, purpose) in [
-            (Format::Pec, Purpose::ExportPec),
-            (Format::Dst, Purpose::ExportDst),
-            (Format::Exp, Purpose::ExportExp),
-            (Format::Jef, Purpose::ExportJef),
-        ] {
+        #[cfg(test)]
+        self.export_menu_formats.clear();
+        for fmt in Format::ALL.iter().copied().filter(|&f| f != Format::Pes && f.can_write()) {
+            #[cfg(test)]
+            self.export_menu_formats.push(fmt);
             if ui.button(format!("{}…", fmt.label())).on_hover_text(fmt.hint()).clicked() {
                 let n = self.doc_name.clone();
-                self.files.show_for(purpose, &n);
+                self.files.show_for(Purpose::Export(fmt), &n);
                 ui.close();
             }
         }
@@ -7574,6 +7910,12 @@ impl App {
                 Purpose::Import if from_start => self.open_from_start(path),
                 Purpose::Import | Purpose::OpenProject => self.open_path(path),
                 Purpose::TemplateImage => self.load_template(&path, false),
+                Purpose::PickFolder => {
+                    self.batch.folder = path.display().to_string();
+                    self.batch.cached_folder = None;
+                    self.batch.report = None;
+                    self.batch.error = None;
+                }
                 purpose => self.save_to(purpose, path),
             }
         }
@@ -7658,6 +8000,161 @@ impl App {
                 }
             });
             self.design_dlg = open;
+        }
+    }
+
+    fn batch_window(&mut self, ctx: &egui::Context) {
+        #[cfg(test)]
+        {
+            self.batch_convert_rect = None;
+        }
+        if !self.batch.open {
+            return;
+        }
+        let trimmed = self.batch.folder.trim().to_string();
+        let dir_ok = Path::new(&trimmed).is_dir();
+        if self.batch.cached_folder.as_deref() != Some(trimmed.as_str()) {
+            self.batch.cached_count = if dir_ok { batch::embroidery_files(Path::new(&trimmed)).len() } else { 0 };
+            self.batch.cached_folder = Some(trimmed.clone());
+        }
+        let count = self.batch.cached_count;
+        let mut open = true;
+        let mut pick_folder = false;
+        let mut do_convert = false;
+        let mut close_btn = false;
+        #[cfg(test)]
+        let mut convert_rect = None;
+
+        egui::Window::new("Converter pasta")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_size([520.0, 320.0])
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Pasta:")
+                        .on_hover_text("Pasta onde estão os arquivos de bordado (sem subpastas)");
+                    let edit = ui
+                        .add(egui::TextEdit::singleline(&mut self.batch.folder).desired_width(320.0))
+                        .on_hover_text("Caminho da pasta com os arquivos de bordado");
+                    if edit.changed() {
+                        self.batch.report = None;
+                        self.batch.error = None;
+                    }
+                    if ui
+                        .button("Escolher…")
+                        .on_hover_text("Escolher uma pasta no computador")
+                        .clicked()
+                    {
+                        pick_folder = true;
+                    }
+                });
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label("Formato:")
+                        .on_hover_text("Formato em que os novos arquivos serão gravados");
+                    let cur = self.batch.format;
+                    egui::ComboBox::from_id_salt("batch_format")
+                        .selected_text(cur.label())
+                        .width(120.0)
+                        .show_ui(ui, |ui| {
+                            for f in Format::ALL.iter().copied().filter(|f| f.can_write()) {
+                                ui.selectable_value(&mut self.batch.format, f, f.label())
+                                    .on_hover_text(f.hint());
+                            }
+                        })
+                        .response
+                        .on_hover_text(cur.hint());
+                });
+                ui.add_space(4.0);
+                let found_txt = if !dir_ok {
+                    "Informe uma pasta existente.".to_string()
+                } else if count == 0 {
+                    "Nenhum arquivo de bordado encontrado nesta pasta.".to_string()
+                } else if count == 1 {
+                    "1 arquivo de bordado encontrado nesta pasta.".to_string()
+                } else {
+                    format!("{count} arquivos de bordado encontrados nesta pasta.")
+                };
+                ui.label(found_txt);
+                ui.label(
+                    RichText::new(format!(
+                        "Os arquivos novos vão para a subpasta convertidos-{}; nada é substituído.",
+                        self.batch.format.ext()
+                    ))
+                    .small()
+                    .weak(),
+                );
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    let r = ui
+                        .add_enabled(count > 0, egui::Button::new(RichText::new("Converter").strong()))
+                        .on_hover_text("Converte os arquivos de bordado desta pasta para o formato escolhido");
+                    #[cfg(test)]
+                    {
+                        convert_rect = Some(r.rect);
+                    }
+                    if r.clicked() {
+                        do_convert = true;
+                    }
+                    if ui.button("Fechar").on_hover_text("Fechar esta janela").clicked() {
+                        close_btn = true;
+                    }
+                });
+                if let Some(err) = &self.batch.error {
+                    ui.add_space(4.0);
+                    ui.colored_label(Color32::from_rgb(220, 80, 70), err);
+                }
+                if let Some(rep) = &self.batch.report {
+                    ui.add_space(6.0);
+                    ui.separator();
+                    ui.add(egui::Label::new(RichText::new(rep.summary()).strong()).wrap());
+                    let failed: Vec<&batch::BatchItem> = rep.items.iter().filter(|it| it.error.is_some()).collect();
+                    if !failed.is_empty() {
+                        ui.add_space(4.0);
+                        ui.label(RichText::new("Arquivos não convertidos:").small().weak());
+                        egui::ScrollArea::vertical()
+                            .id_salt("batch_failed_scroll")
+                            .max_height(140.0)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                for it in failed {
+                                    let name = it
+                                        .source
+                                        .file_name()
+                                        .map(|s| s.to_string_lossy().into_owned())
+                                        .unwrap_or_else(|| it.source.display().to_string());
+                                    let reason = it.error.as_deref().unwrap_or("");
+                                    ui.add(egui::Label::new(RichText::new(format!("{name}: {reason}")).color(Color32::from_rgb(220, 90, 70))).wrap());
+                                }
+                            });
+                    }
+                }
+            });
+        #[cfg(test)]
+        {
+            self.batch_convert_rect = convert_rect;
+        }
+        if pick_folder {
+            self.files.show_for(Purpose::PickFolder, self.batch.folder.trim());
+        }
+        if do_convert {
+            let dir = Path::new(self.batch.folder.trim());
+            match batch::convert_folder(dir, self.batch.format, &self.dst) {
+                Ok(rep) => {
+                    self.status = rep.summary();
+                    self.batch.report = Some(rep);
+                    self.batch.error = None;
+                }
+                Err(e) => {
+                    self.batch.error = Some(e.clone());
+                    self.batch.report = None;
+                    self.status = format!("Converter pasta: {e}");
+                }
+            }
+        }
+        if close_btn || !open {
+            self.batch.open = false;
         }
     }
 
@@ -7967,9 +8464,11 @@ impl App {
         if cmd(ui, has, "📑 Duplicar", &self.shortcut_text(Action::Duplicate)) {
             self.run_action(Action::Duplicate);
         }
-        if cmd(ui, !self.clipboard.is_empty(), "📋 Colar aqui", &self.shortcut_text(Action::Paste)) {
+        let paste_btn = egui::Button::new("📋 Colar aqui").shortcut_text(self.shortcut_text(Action::Paste));
+        if ui.add(paste_btn).on_hover_text("Cola objetos copiados ou uma imagem da área de transferência").clicked() {
             let at = self.menu_at;
-            self.paste(at);
+            self.paste_action(at);
+            ui.close();
         }
         let attr_src = self.clipboard.iter().any(|it| matches!(it.body, Body::Shape(_)));
         if cmd(ui, attr_src && shapes, "🖌 Colar atributos", "") {

@@ -1,13 +1,15 @@
-//! Reading and writing machine embroidery formats (PES, PEC, DST, EXP, JEF)
-//! through a common command list in whole units of 0.1 mm.
+//! Reading and writing machine embroidery formats (PES, PEC, DST, EXP, JEF,
+//! HUS, VIP, SHV, PCS, SEW, XXX, PHC) through a common command list in
+//! whole units of 0.1 mm.
 
 use crate::doc::Run;
+use crate::formats_more;
 use crate::geom::*;
 use crate::stitch::{self, Cmd};
 use crate::threads;
 use serde::{Deserialize, Serialize};
 
-const MAX_RECORDS: usize = 5_000_000;
+pub(crate) const MAX_RECORDS: usize = 5_000_000;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Format {
@@ -16,10 +18,30 @@ pub enum Format {
     Dst,
     Exp,
     Jef,
+    Hus,
+    Vip,
+    Shv,
+    Pcs,
+    Sew,
+    Xxx,
+    Phc,
 }
 
 impl Format {
-    pub const ALL: [Format; 5] = [Format::Pes, Format::Pec, Format::Dst, Format::Exp, Format::Jef];
+    pub const ALL: [Format; 12] = [
+        Format::Pes,
+        Format::Pec,
+        Format::Dst,
+        Format::Exp,
+        Format::Jef,
+        Format::Hus,
+        Format::Vip,
+        Format::Shv,
+        Format::Pcs,
+        Format::Sew,
+        Format::Xxx,
+        Format::Phc,
+    ];
 
     pub fn ext(self) -> &'static str {
         match self {
@@ -28,6 +50,13 @@ impl Format {
             Format::Dst => "dst",
             Format::Exp => "exp",
             Format::Jef => "jef",
+            Format::Hus => "hus",
+            Format::Vip => "vip",
+            Format::Shv => "shv",
+            Format::Pcs => "pcs",
+            Format::Sew => "sew",
+            Format::Xxx => "xxx",
+            Format::Phc => "phc",
         }
     }
 
@@ -38,6 +67,13 @@ impl Format {
             Format::Dst => "DST",
             Format::Exp => "EXP",
             Format::Jef => "JEF",
+            Format::Hus => "HUS",
+            Format::Vip => "VIP",
+            Format::Shv => "SHV",
+            Format::Pcs => "PCS",
+            Format::Sew => "SEW",
+            Format::Xxx => "XXX",
+            Format::Phc => "PHC",
         }
     }
 
@@ -48,6 +84,13 @@ impl Format {
             Format::Dst => "Formato industrial amplamente aceito; não guarda as cores das linhas.",
             Format::Exp => "Formato industrial simples de pontos; não guarda as cores das linhas.",
             Format::Jef => "Formato de máquina doméstica com cores e bastidor até 200 × 200 mm.",
+            Format::Hus => "Formato comprimido de máquina doméstica com cores e bastidor até 240 × 150 mm.",
+            Format::Vip => "Formato comprimido de máquina doméstica com bastidor até 360 × 200 mm (somente leitura).",
+            Format::Shv => "Formato de máquina doméstica com blocos de cor e bastidor até 240 × 150 mm.",
+            Format::Pcs => "Formato de máquina doméstica com cores RGB e bastidor até 120 × 115 mm.",
+            Format::Sew => "Formato antigo de máquina doméstica com cores e bastidor até 126 × 110 mm.",
+            Format::Xxx => "Formato de máquina doméstica com cores RGB e bastidor até 260 × 160 mm.",
+            Format::Phc => "Formato de máquina doméstica com cores da tabela PEC (somente leitura).",
         }
     }
 
@@ -59,12 +102,23 @@ impl Format {
             "dst" => Some(Format::Dst),
             "exp" => Some(Format::Exp),
             "jef" => Some(Format::Jef),
+            "hus" => Some(Format::Hus),
+            "vip" => Some(Format::Vip),
+            "shv" => Some(Format::Shv),
+            "pcs" => Some(Format::Pcs),
+            "sew" => Some(Format::Sew),
+            "xxx" => Some(Format::Xxx),
+            "phc" => Some(Format::Phc),
             _ => None,
         }
     }
 
     pub fn has_colors(self) -> bool {
         !matches!(self, Format::Dst | Format::Exp)
+    }
+
+    pub fn can_write(self) -> bool {
+        !matches!(self, Format::Phc | Format::Vip)
     }
 }
 
@@ -125,10 +179,24 @@ pub fn read(f: Format, data: &[u8], cut_jumps: u32) -> Result<Loaded, String> {
         Format::Dst => read_dst(data, cut_jumps),
         Format::Exp => read_exp(data),
         Format::Jef => read_jef(data),
+        Format::Hus => formats_more::read_hus(data),
+        Format::Vip => formats_more::read_vip(data),
+        Format::Shv => formats_more::read_shv(data),
+        Format::Pcs => formats_more::read_pcs(data),
+        Format::Sew => formats_more::read_sew(data),
+        Format::Xxx => formats_more::read_xxx(data),
+        Format::Phc => formats_more::read_phc(data),
     }
 }
 
 pub fn write(f: Format, runs: &[Run], name: &str, dst: &DstOpts) -> Result<Vec<u8>, String> {
+    if !f.can_write() {
+        return Err(match f {
+            Format::Phc => "O formato PHC é somente leitura.".into(),
+            Format::Vip => "O formato VIP é somente leitura por enquanto.".into(),
+            _ => format!("Gravar {} ainda não está disponível.", f.label()),
+        });
+    }
     let clean = clean_runs(runs);
     if !clean.iter().any(|r| r.segs.iter().any(|s| s.len() >= 2)) {
         return Err("o desenho não tem pontos para gravar".into());
@@ -139,13 +207,16 @@ pub fn write(f: Format, runs: &[Run], name: &str, dst: &DstOpts) -> Result<Vec<u
         Format::Dst => write_dst(&clean, name, dst),
         Format::Exp => write_exp(&clean),
         Format::Jef => write_jef(&clean),
+        Format::Hus => formats_more::write_hus(&clean, name),
+        Format::Shv => formats_more::write_shv(&clean, name),
+        Format::Pcs => formats_more::write_pcs(&clean),
+        Format::Sew => formats_more::write_sew(&clean),
+        Format::Xxx => formats_more::write_xxx(&clean),
+        Format::Vip | Format::Phc => unreachable!(),
     }
 }
 
 pub fn warning(f: Format, runs: &[Run]) -> Option<String> {
-    if f != Format::Jef {
-        return None;
-    }
     let clean = clean_runs(runs);
     let u = crate::pes::to_units(&clean);
     let b = runs_bbox(&u);
@@ -154,14 +225,38 @@ pub fn warning(f: Format, runs: &[Run]) -> Option<String> {
     }
     let w = b.w().round() as i32;
     let h = b.h().round() as i32;
-    if jef_hoop(w, h) == 0 {
-        Some(format!(
-            "O desenho ({:.1} × {:.1} mm) é maior que o bastidor de 200 × 200 mm do formato JEF.",
-            w as f64 / 10.0,
-            h as f64 / 10.0
-        ))
-    } else {
+    if f == Format::Jef {
+        return if jef_hoop(w, h) == 0 {
+            Some(format!(
+                "O desenho ({:.1} × {:.1} mm) é maior que o bastidor de 200 × 200 mm do formato JEF.",
+                w as f64 / 10.0,
+                h as f64 / 10.0
+            ))
+        } else {
+            None
+        };
+    }
+    let (max_w, max_h) = match f {
+        Format::Hus => (2400, 1500),
+        Format::Vip => (3600, 2000),
+        Format::Shv => (2400, 1500),
+        Format::Pcs => (1200, 1150),
+        Format::Sew => (1260, 1100),
+        Format::Xxx => (2600, 1600),
+        _ => return None,
+    };
+    let fits = (w <= max_w && h <= max_h) || (w <= max_h && h <= max_w);
+    if fits {
         None
+    } else {
+        Some(format!(
+            "O desenho ({:.1} × {:.1} mm) é maior que o bastidor de {} × {} mm do formato {}.",
+            w as f64 / 10.0,
+            h as f64 / 10.0,
+            max_w / 10,
+            max_h / 10,
+            f.label()
+        ))
     }
 }
 
@@ -174,7 +269,7 @@ pub fn recolor(runs: &mut [Run], colors: &[u8]) {
 // ---------------------------------------------------------------- common list
 
 /// Drop empty segments and empty runs, keeping `uncut` pointing at the right segments.
-fn clean_runs(runs: &[Run]) -> Vec<Run> {
+pub(crate) fn clean_runs(runs: &[Run]) -> Vec<Run> {
     let mut out = Vec::new();
     for r in runs {
         let mut segs = Vec::new();
@@ -196,7 +291,7 @@ fn clean_runs(runs: &[Run]) -> Vec<Run> {
     out
 }
 
-fn runs_bbox(runs: &[Run]) -> BBox {
+pub(crate) fn runs_bbox(runs: &[Run]) -> BBox {
     let mut b = BBox::empty();
     for r in runs {
         for s in &r.segs {
@@ -209,7 +304,7 @@ fn runs_bbox(runs: &[Run]) -> BBox {
 }
 
 /// Convert runs (mm) to a command list in whole units of 0.1 mm, centred on (0, 0).
-fn to_list(runs: &[Run]) -> Vec<Cmd> {
+pub(crate) fn to_list(runs: &[Run]) -> Vec<Cmd> {
     let clean = clean_runs(runs);
     let u = crate::pes::to_units(&clean);
     let raw = stitch::to_stream(&u);
@@ -289,7 +384,7 @@ pub(crate) fn from_list(cmds: &[Cmd], colors: &[u8]) -> Vec<Run> {
 
 /// Split an integer delta into at least `min` nearly equal steps with |dx|, |dy| <= max
 /// and exact sum (no drift).
-fn split_move(dx: i32, dy: i32, max: i32, min: usize) -> Vec<(i32, i32)> {
+pub(crate) fn split_move(dx: i32, dy: i32, max: i32, min: usize) -> Vec<(i32, i32)> {
     let max = max.max(1) as i64;
     let dx = dx as i64;
     let dy = dy as i64;
@@ -660,11 +755,11 @@ fn read_exp(data: &[u8]) -> Result<Loaded, String> {
 
 // ---------------------------------------------------------------- JEF
 
-fn wi32(o: &mut Vec<u8>, v: i32) {
+pub(crate) fn wi32(o: &mut Vec<u8>, v: i32) {
     o.extend_from_slice(&v.to_le_bytes());
 }
 
-fn ri32(data: &[u8], off: usize) -> Option<i32> {
+pub(crate) fn ri32(data: &[u8], off: usize) -> Option<i32> {
     data.get(off..off + 4).map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
 }
 
@@ -871,6 +966,16 @@ fn read_jef(data: &[u8]) -> Result<Loaded, String> {
 
     let mut cmds = Vec::new();
     let (mut x, mut y) = (0i64, 0i64);
+    let mut jump_run = 0u32;
+    let mut has_cut_jump = false;
+    let flush_jumps = |cmds: &mut Vec<Cmd>, jump_run: &mut u32, has_cut_jump: &mut bool, x: i64, y: i64| {
+        if *jump_run > 0 {
+            let cut = *jump_run >= 3;
+            *has_cut_jump |= cut;
+            cmds.push(Cmd::Jump(p(x as f64, y as f64), cut));
+            *jump_run = 0;
+        }
+    };
     let mut i = stitch_off;
     let mut count = 0usize;
     while i + 2 <= data.len() && count < MAX_RECORDS {
@@ -880,6 +985,7 @@ fn read_jef(data: &[u8]) -> Result<Loaded, String> {
         if b0 == 0x80 {
             match b1 {
                 0x10 => {
+                    flush_jumps(&mut cmds, &mut jump_run, &mut has_cut_jump, x, y);
                     cmds.push(Cmd::End);
                     break;
                 }
@@ -887,6 +993,7 @@ fn read_jef(data: &[u8]) -> Result<Loaded, String> {
                     if i + 4 > data.len() {
                         break;
                     }
+                    flush_jumps(&mut cmds, &mut jump_run, &mut has_cut_jump, x, y);
                     let dx = (data[i + 2] as i8) as i64;
                     let dy_up = (data[i + 3] as i8) as i64;
                     i += 4;
@@ -894,7 +1001,7 @@ fn read_jef(data: &[u8]) -> Result<Loaded, String> {
                     if dx != 0 || dy_up != 0 {
                         x += dx;
                         y -= dy_up;
-                        cmds.push(Cmd::Jump(p(x as f64, y as f64), true));
+                        jump_run = 1;
                     }
                 }
                 0x02 => {
@@ -906,17 +1013,26 @@ fn read_jef(data: &[u8]) -> Result<Loaded, String> {
                     i += 4;
                     x += dx;
                     y -= dy_up;
-                    cmds.push(Cmd::Jump(p(x as f64, y as f64), true));
+                    jump_run = jump_run.saturating_add(1);
                 }
                 _ => break,
             }
         } else {
+            flush_jumps(&mut cmds, &mut jump_run, &mut has_cut_jump, x, y);
             i += 2;
             let dx = (b0 as i8) as i64;
             let dy_up = (b1 as i8) as i64;
             x += dx;
             y -= dy_up;
             cmds.push(Cmd::Stitch(p(x as f64, y as f64)));
+        }
+    }
+    flush_jumps(&mut cmds, &mut jump_run, &mut has_cut_jump, x, y);
+    if !has_cut_jump {
+        for c in &mut cmds {
+            if let Cmd::Jump(_, cut) = c {
+                *cut = true;
+            }
         }
     }
 
@@ -960,6 +1076,9 @@ mod tests {
         let dst = DstOpts::default();
 
         for f in Format::ALL {
+            if !f.can_write() {
+                continue;
+            }
             let bytes = write(f, &orig, "teste", &dst).unwrap();
             let loaded = read(f, &bytes, dst.saltos_corte).unwrap();
             assert_eq!(loaded.colors_known, f.has_colors(), "{f:?}");
@@ -1123,6 +1242,9 @@ mod tests {
                     let buf: Vec<u8> = (0..len).map(|_| next()).collect();
                     let _ = read(f, &buf, 3);
                 }
+            }
+            if !f.can_write() {
+                continue;
             }
             let valid = write(f, &sample_design(), "t", &DstOpts::default()).unwrap();
             for cut in 0..valid.len() {

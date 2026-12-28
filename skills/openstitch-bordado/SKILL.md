@@ -32,7 +32,8 @@ description: Criar ou editar uma matriz de bordado no OpenStitch pelas ferrament
    `previa` com `imagem_fundo`; com `cortes: true` aparecem tesouras onde a
    linha é cortada.
 6. **Acabamento**: `estatisticas`, ordem de costura e exportação com
-   `exportar_bordado` em PES, PEC, DST, EXP ou JEF (skill
+   `exportar_bordado` em PES, PEC, DST, EXP, JEF, HUS, SHV, PCS, SEW
+   ou XXX, ou `converter_pasta` para converter uma pasta inteira (skill
    openstitch-cores-e-acabamento).
 
 ## Regras fixas
